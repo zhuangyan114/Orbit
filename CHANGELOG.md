@@ -2,6 +2,14 @@
 
 按版本从新到旧排列。
 
+## 1.2.4 — 2026-12-03
+
+- 修复 Watch 展开 `float[]` 和 `double[]` 时十进制值按整数显示的问题。全局和结构体成员的多维数组可逐层展开，普通 Watch、指针解引用和快速采样共用浮点解码。
+- 修复高位置位的无符号枚举显示为负数，以及 DWARF 间接字符串偏移为零时丢失变量类型的问题。
+- Orbit 自动发现 RMLink Connector 公布的 API 端口，支持显式指定端口和旧版 Connector 的默认端口 `3243`。
+- Timeline 将采样率移到工具栏右侧，使其与绘图区右边缘对齐。
+- J-Link 调试统一使用 Native helper。旧版 Legacy 配置会提示迁移，`orbit.jlinkDllPath` 仍可用于指定 DLL 路径。
+
 ## 1.2.3 — 2026-11-22
 
 - DAPLink 和 RMLink 可按 `device` 自动选择烧录配置。已登记芯片默认走现有快速路径，`flashBackend: "openocd"` 可切换到随 Orbit 提供的 OpenOCD。烧录校验后由 Orbit 接管探针，进入调试。

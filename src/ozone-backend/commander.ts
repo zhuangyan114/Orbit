@@ -3123,6 +3123,34 @@ case 'readVariableRuntime':
   }
 
   private resolveFastDataSampleSpec(expression: string): FastDataSampleSpec | null {
+    const location = this.resolveVariablePath(expression);
+    if (!location) return null;
+    const { sym, typeOffset, currentType, offset, pointerChain, hasPath } = location;
+    if (!currentType && sym.size > 8) return null;
+    if (!this.isFastScalarType(currentType)) return null;
+    const size = this.getScalarReadSize(hasPath ? undefined : sym.size, currentType);
+    const typeName = typeOffset ? this.getDwarfTypeName(typeOffset) : currentType?.typeName || currentType?.name || '';
+    const scalar = {
+      expression,
+      size,
+      typeName,
+      isFloat: this.isFloatType(currentType),
+      signed: this.isSignedIntegerType(currentType),
+      format: this.fastDataSampleFormat(currentType, typeName),
+    };
+    if (pointerChain.length === 1) {
+      const pointerAddress = pointerChain[0].pointerAddress;
+      return { ...scalar, address: pointerAddress, pointerAddress, pointeeOffset: offset };
+    }
+    if (pointerChain.length > 1) {
+      pointerChain.push({ pointerAddress: 0, offset });
+      return { ...scalar, address: pointerChain[0].pointerAddress, pointerChain };
+    }
+    const address = this.checkedVariableAddress(sym.address, offset, size);
+    return address === null ? null : { ...scalar, address };
+  }
+
+  private resolveVariablePath(expression: string) {
     // Parse the entire path before planning reads; never accept a valid prefix
     // of an unsupported expression (e.g. a variable index or trailing ';').
     const path = expression.match(/^([A-Za-z_]\w*)((?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[\s*\d+\s*\])*)$/);
@@ -3146,7 +3174,7 @@ case 'readVariableRuntime':
         || (currentType.byteSize && currentType.byteSize !== 4)
         || pointerChain.length >= FAST_SAMPLE_MAX_POINTER_DEREFERENCES) return false;
       if (pointerChain.length === 0) {
-        const address = this.checkedFastSampleAddress(sym.address, offset, 4);
+        const address = this.checkedVariableAddress(sym.address, offset, 4);
         if (address === null) return false;
         pointerChain.push({ pointerAddress: address, offset: 0 });
       } else {
@@ -3189,28 +3217,7 @@ case 'readVariableRuntime':
       if (!currentType) return null;
     }
 
-    if (!currentType && sym.size > 8) return null;
-    if (!this.isFastScalarType(currentType)) return null;
-    const size = this.getScalarReadSize(path[2] ? undefined : sym.size, currentType);
-    const typeName = typeOffset ? this.getDwarfTypeName(typeOffset) : currentType?.typeName || currentType?.name || '';
-    const scalar = {
-      expression,
-      size,
-      typeName,
-      isFloat: this.isFloatType(currentType),
-      signed: this.isSignedIntegerType(currentType),
-      format: this.fastDataSampleFormat(currentType, typeName),
-    };
-    if (pointerChain.length === 1) {
-      const pointerAddress = pointerChain[0].pointerAddress;
-      return { ...scalar, address: pointerAddress, pointerAddress, pointeeOffset: offset };
-    }
-    if (pointerChain.length > 1) {
-      pointerChain.push({ pointerAddress: 0, offset });
-      return { ...scalar, address: pointerChain[0].pointerAddress, pointerChain };
-    }
-    const address = this.checkedFastSampleAddress(sym.address, offset, size);
-    return address === null ? null : { ...scalar, address };
+    return { sym, typeOffset, currentType, offset, pointerChain, hasPath: !!path[2] };
   }
 
   private fastDataSampleFormat(
@@ -3423,7 +3430,7 @@ case 'readVariableRuntime':
         if (!pointers[index] || depth >= chain.length) continue;
         const final = depth === chain.length - 1;
         const size = final ? specs[index].size : 4;
-        const address = this.checkedFastSampleAddress(pointers[index], chain[depth].offset, size);
+        const address = this.checkedVariableAddress(pointers[index], chain[depth].offset, size);
         rawByIndex[index] = null;
         if (address === null) { pointers[index] = 0; continue; }
         if (final) resolvedAddresses[index] = address;
@@ -3453,73 +3460,21 @@ case 'readVariableRuntime':
         continue;
       }
 
-      let value: number | string;
-      let display: string;
-      let hex: string;
-      let exactValue: string | undefined;
-      let numericValueExact: boolean | undefined;
-      if (spec.isFloat) {
-        value = this.readBytesAsFloat(raw, spec.size);
-        display = spec.size === 8 ? `${value.toExponential(6)}` : `${value.toFixed(6)}`;
-        hex = `0x${Array.from(raw.slice(0, spec.size)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
-      } else {
-        const formatted = this.formatScalarValue(
-          raw,
-          spec.size,
-          spec.format || { kind: 'base', encoding: spec.signed ? 'signed' : 'unsigned', name: spec.typeName || '' },
-        );
-        value = formatted.value;
-        display = formatted.display;
-        hex = formatted.hex;
-        exactValue = formatted.exactValue;
-        numericValueExact = formatted.numericValueExact;
-      }
-
-      results.push({
-        expression: spec.expression,
-        value,
-        display,
-        hex,
-        exactValue,
-        numericValueExact,
-        address: resolvedAddresses[index],
-        typeName: spec.typeName,
-      });
+      results.push(this.formatSampleValue(spec, raw, resolvedAddresses[index]));
     }
     this.fastSamplingFormatMs.record(performance.now() - formatStartedAt);
     return results;
   }
 
-  /** Formats XR frames separately so their evolution cannot change the host fast-read path. */
-  private formatProbeSample(spec: FastDataSampleSpec, raw: Uint8Array, address?: number): WatchValue {
-    let value: number | string;
-    let display: string;
-    let hex: string;
-    let exactValue: string | undefined;
-    let numericValueExact: boolean | undefined;
-    if (spec.isFloat) {
-      value = this.readBytesAsFloat(raw, spec.size);
-      display = spec.size === 8 ? `${value.toExponential(6)}` : `${value.toFixed(6)}`;
-      hex = `0x${Array.from(raw.slice(0, spec.size)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
-    } else {
-      const formatted = this.formatScalarValue(
+  private formatSampleValue(spec: FastDataSampleSpec, raw: Uint8Array, address?: number): WatchValue {
+    return {
+      expression: spec.expression,
+      ...this.formatScalarValue(
         raw,
         spec.size,
         spec.format || { kind: 'base', encoding: spec.signed ? 'signed' : 'unsigned', name: spec.typeName || '' },
-      );
-      value = formatted.value;
-      display = formatted.display;
-      hex = formatted.hex;
-      exactValue = formatted.exactValue;
-      numericValueExact = formatted.numericValueExact;
-    }
-    return {
-      expression: spec.expression,
-      value,
-      display,
-      hex,
-      exactValue,
-      numericValueExact,
+        spec.isFloat,
+      ),
       address,
       typeName: spec.typeName,
     };
@@ -3560,7 +3515,7 @@ case 'readVariableRuntime':
       values: frame.v.flatMap(([index, ok, hexBytes]) => {
         const spec = specs[index];
         if (!spec || !ok) return [];
-        return [this.formatProbeSample(spec, Buffer.from(hexBytes, 'hex'))];
+        return [this.formatSampleValue(spec, Buffer.from(hexBytes, 'hex'))];
       }),
     }));
     const data: ProbeSampleBatch = {
@@ -3583,10 +3538,10 @@ case 'readVariableRuntime':
     return result.ok ? { ok: true, data: result.data ?? {} } : { ok: false, errorCode: result.errorCode, error: result.message };
   }
 
-  private checkedFastSampleAddress(base: number, offset: number, size: number): number | null {
+  private checkedVariableAddress(base: number, offset: number, size: number): number | null {
     if (!Number.isInteger(base) || base <= 0 || base > 0xFFFF_FFFF
       || !Number.isInteger(offset) || offset < 0
-      || !Number.isInteger(size) || size < 1 || size > 8) return null;
+      || !Number.isSafeInteger(size) || size < 1) return null;
     const address = base + offset;
     return Number.isSafeInteger(address) && address > 0 && address <= 0xFFFF_FFFF
       && address + size <= 0x1_0000_0000
@@ -3639,58 +3594,26 @@ case 'readVariableRuntime':
       return { ok: true, data: this.makeNumericWatchValue(expression, sym.address, 'address', true) };
     }
 
-    // Handle array element access: name[index]
-    const bracketMatch = expression.match(/^(\w+)\[(\d+)\]$/);
-    if (bracketMatch) {
-      const baseName = bracketMatch[1];
-      const index = parseInt(bracketMatch[2], 10);
-      const baseSym = this.symbols.find(s => s.name === baseName);
-      if (baseSym) {
-        const varTypeOffset = this.dwarfInfo.varToType.get(baseSym.name);
-        if (varTypeOffset) {
-          const resolvedType = this.resolveDwarfType(varTypeOffset);
-          if (resolvedType && resolvedType.kind === 'array' && resolvedType.arrayCount && index >= 0 && index < resolvedType.arrayCount) {
-            const elemTypeOffset = resolvedType.typeOffset;
-            const elemType = elemTypeOffset ? this.resolveDwarfType(elemTypeOffset) : null;
-            const elemTypeName = elemTypeOffset ? this.getDwarfTypeName(elemTypeOffset) : (elemType?.typeName || elemType?.name || '');
-            const elemSize = elemType?.byteSize || 4;
-            const elemAddr = baseSym.address + index * elemSize;
-
-            if (!force && !(await this.targetIsHalted())) {
-              this.throwIfEvaluationCancelled(watchContext);
-              return { ok: false, error: 'process is running' };
-            }
-            if (!force) {
-              await new Promise<void>(r => setTimeout(r, 100));
-              this.throwIfEvaluationCancelled(watchContext);
-            }
-
-            const raw = await this.evaluateReadMemory(elemAddr, elemSize, watchContext);
-            if (raw) {
-              const isFloat = this.isFloatType(elemType);
-              let value: number | string;
-              let display: string;
-              let exactValue: string | undefined;
-              let numericValueExact: boolean | undefined;
-              if (isFloat && raw.length >= (elemType?.byteSize || 4)) {
-                value = this.readBytesAsFloat(raw, elemType!.byteSize);
-                display = elemType!.byteSize === 8 ? `${value.toExponential(6)}` : `${value.toFixed(6)}`;
-              } else {
-                const formatted = this.formatScalarValue(raw, elemSize, elemType);
-                value = formatted.value;
-                display = formatted.display;
-                exactValue = formatted.exactValue;
-                numericValueExact = formatted.numericValueExact;
-              }
-              return {
-                ok: true,
-                data: { expression, value, display, hex: this.formatScalarValue(raw, elemSize, elemType).hex, exactValue, numericValueExact, address: elemAddr, typeName: elemTypeName } as WatchValue,
-              };
-            }
-            return { ok: false, error: `read failed at 0x${elemAddr.toString(16)}` };
-          }
-        }
+    const indexedLocation = expression.includes('[') ? this.resolveVariablePath(expression) : null;
+    if (indexedLocation?.typeOffset && indexedLocation.currentType && indexedLocation.pointerChain.length === 0) {
+      const { sym, offset, typeOffset, currentType } = indexedLocation;
+      const size = currentType.byteSize;
+      const address = this.checkedVariableAddress(sym.address, offset, size);
+      if (address === null) return { ok: false, error: 'Invalid array element address' };
+      if (!force && !(await this.targetIsHalted())) {
+        this.throwIfEvaluationCancelled(watchContext);
+        return { ok: false, error: 'process is running' };
       }
+      if (!force) {
+        await new Promise<void>(r => setTimeout(r, 100));
+        this.throwIfEvaluationCancelled(watchContext);
+      }
+
+      const raw = await this.evaluateReadMemory(address, size, watchContext);
+      if (!raw || raw.length < size) return { ok: false, error: `read failed at 0x${address.toString(16)}` };
+      const data = await this.evaluateSingleField(raw, { name: expression, typeOffset, byteOffset: 0 },
+        this.dwarfInfo.typeDefs, address, '', 0, watchContext);
+      return { ok: true, data };
     }
 
     let sym = this.symbols.find(s => s.name === expression);
@@ -3855,46 +3778,9 @@ case 'readVariableRuntime':
               } as WatchValue,
             };
           }
-          const children: WatchValue[] = [];
-          for (let i = 0; i < count; i++) {
-            this.throwIfEvaluationCancelled(watchContext);
-            const elemAddr = sym.address + i * elemSize;
-            const elemRawOffset = i * elemSize;
-            if ((elemType?.kind === 'struct' || elemType?.kind === 'union') && elemType.fields) {
-              const childRaw = raw.slice(elemRawOffset, elemRawOffset + elemSize);
-              const elementExpression = `${expression}[${i}]`;
-              const structChildren = this.shouldExpandWatchNode(elementExpression, watchContext)
-                ? await this.evaluateStructFields(childRaw, elemType.fields, elemType.typeDefs || this.dwarfInfo.typeDefs, elemAddr, elementExpression, 0, watchContext)
-                : undefined;
-              children.push({
-                expression: `[${i}]`,
-                evaluateName: elementExpression,
-                value: structChildren?.[0]?.value ?? 0,
-                display: structChildren
-                  ? `${elemType.name || 'struct'} { ${structChildren.map(c => `${c.expression}=${c.display}`).join(', ')} }`
-                  : (elemType.name || 'struct'),
-                hex: '',
-                address: elemAddr,
-                typeName: elemTypeName,
-                hasChildren: true,
-                children: structChildren,
-              });
-            } else {
-              const end = Math.min(elemRawOffset + elemSize, raw.length);
-              const elemRaw = raw.slice(elemRawOffset, end);
-              const formatted = this.formatScalarValue(elemRaw, elemSize, elemType);
-              children.push({
-                expression: `[${i}]`,
-                value: formatted.value,
-                display: formatted.display,
-                hex: formatted.hex,
-                exactValue: formatted.exactValue,
-                numericValueExact: formatted.numericValueExact,
-                address: elemAddr,
-                typeName: elemTypeName,
-              });
-            }
-          }
+          const children = await this.evaluateArrayChildren(
+            raw, count, elemTypeOffset || '', elemSize, sym.address, expression, 0, watchContext,
+          );
           return {
             ok: true,
             data: {
@@ -3932,26 +3818,11 @@ case 'readVariableRuntime':
       return { ok: false, error: `read failed at 0x${sym.address.toString(16)}` };
     }
 
-    const isFloat = this.isFloatType(resolvedType);
-
-    let value: number | string;
-    let display: string;
-    let exactValue: string | undefined;
-    let numericValueExact: boolean | undefined;
-    if (isFloat && raw.length >= (resolvedType?.byteSize || 4)) {
-      value = this.readBytesAsFloat(raw, resolvedType!.byteSize);
-      if (resolvedType!.byteSize === 8) display = `${value.toExponential(6)}`;
-      else display = `${value.toFixed(6)}`;
-    } else {
-      const formatted = this.formatScalarValue(raw, readSize, resolvedType);
-      value = formatted.value;
-      display = formatted.display;
-      exactValue = formatted.exactValue;
-      numericValueExact = formatted.numericValueExact;
-    }
-    if (this.isFunctionPointerType(resolvedType) && typeof value === 'number') {
-      display = this.formatFunctionPointer(value);
-    }
+    const formatted = this.formatScalarValue(raw, readSize, resolvedType);
+    const { value } = formatted;
+    const display = this.isFunctionPointerType(resolvedType) && typeof value === 'number'
+      ? this.formatFunctionPointer(value)
+      : formatted.display;
     let typeName = '';
     if (varTypeOffset) {
       const tn = this.getDwarfTypeName(varTypeOffset);
@@ -3970,17 +3841,10 @@ case 'readVariableRuntime':
       ? await this.evaluatePointerChildren(pointerValue, resolvedType!.typeOffset!, expression, 1, watchContext)
       : undefined;
 
-    const hexValue = isFloat
-      ? `0x${Array.from(raw.slice(0, readSize)).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`
-      : this.formatScalarValue(raw, readSize, resolvedType).hex;
-
     return {
       ok: true,
       data: {
-        expression, value, display,
-        hex: hexValue,
-        exactValue,
-        numericValueExact,
+        expression, ...formatted, display,
         address: sym.address,
         typeName,
         hasChildren: pointerHasChildren,
@@ -4052,16 +3916,13 @@ case 'readVariableRuntime':
     const resolved = offset ? this.resolveDwarfType(offset) : null;
     const size = builtinSize || this.getScalarReadSize(resolved?.byteSize, resolved) || 4;
     const raw = await this.evaluateReadMemory(address, size, watchContext);
-    if (!raw) return null;
-    const formatted = this.formatScalarValue(raw, size, resolved || { kind: 'base', name: typeName });
+    if (!raw || raw.length < size) return null;
+    const type = resolved || { kind: 'base', name: typeName, encoding: /^(float|double)$/.test(typeName) ? 'float' : undefined };
+    const formatted = this.formatScalarValue(raw, size, type);
     return {
       expression,
       evaluateName: expression,
-      value: formatted.value,
-      display: formatted.display,
-      hex: formatted.hex,
-      exactValue: formatted.exactValue,
-      numericValueExact: formatted.numericValueExact,
+      ...formatted,
       address,
       typeName,
     };
@@ -4273,15 +4134,17 @@ case 'readVariableRuntime':
     if (!info) return false;
     if (info.kind !== 'base') return false;
     const enc = (info.encoding || '').toLowerCase();
-    return enc.includes('float') || enc === '4' || enc === '0x4';
+    return enc === 'float' || enc === '4' || enc === '0x4' || /\(float\)$/.test(enc);
   }
 
   private isSignedIntegerType(info: { kind?: string; encoding?: string; name?: string; typeName?: string } | null): boolean {
-    if (!info || info.kind !== 'base') return false;
+    if (!info || (info.kind !== 'base' && info.kind !== 'enum')) return false;
     const enc = (info.encoding || '').toLowerCase();
     const name = `${info.typeName || ''} ${info.name || ''}`.trim().toLowerCase();
-    if (enc.includes('unsigned') || (name.startsWith('uint') && /^uint\d*_?t?\b/.test(name))) return false;
-    return enc.includes('signed') || enc === '5' || enc === '0x5' || /^int\d+_t\b/.test(name) || name.includes('short') || name === 'int';
+    if (enc.includes('unsigned') || /^(?:7|8|0x[78])$/.test(enc)) return false;
+    if (info.kind === 'enum') return true;
+    if (name.startsWith('uint') && /^uint\d*_?t?\b/.test(name)) return false;
+    return enc.includes('signed') || /^(?:5|6|0x[56])$/.test(enc) || /^int\d+_t\b/.test(name) || name.includes('short') || name === 'int';
   }
 
   private isBooleanType(info: { kind?: string; encoding?: string; name?: string; typeName?: string } | null): boolean {
@@ -4340,18 +4203,24 @@ case 'readVariableRuntime':
       typeName?: string;
       enumerators?: Array<{ name: string; value: string }>;
     } | null,
+    isFloat = this.isFloatType(info),
   ): { value: number | string; display: string; hex: string; exactValue?: string; numericValueExact?: boolean } {
     const unsigned = this.readUnsignedLittleEndianBigInt(raw, byteSize);
+    const hex = `0x${unsigned.toString(16).toUpperCase().padStart(byteSize * 2, '0')}`;
+    if (isFloat && (byteSize === 4 || byteSize === 8) && raw.length >= byteSize) {
+      const value = this.readBytesAsFloat(raw, byteSize);
+      const display = byteSize === 8 ? value.toExponential(6) : value.toFixed(6);
+      return { value, display, hex };
+    }
     const bits = BigInt(byteSize * 8);
     const range = 1n << bits;
     const signBit = 1n << (bits - 1n);
-    const signed = this.isSignedIntegerType(info) || info?.kind === 'enum';
+    const signed = this.isSignedIntegerType(info);
     const integer = signed && unsigned >= signBit ? unsigned - range : unsigned;
     const exactValue = integer.toString(10);
     const numeric = Number(integer);
     const numericValueExact = Number.isSafeInteger(numeric);
     const value: number | string = numericValueExact ? numeric : exactValue;
-    const hex = `0x${unsigned.toString(16).toUpperCase().padStart(byteSize * 2, '0')}`;
     const exactSuffix = numericValueExact ? `${numeric}` : exactValue;
 
     if (this.isBooleanType(info)) {
@@ -4514,6 +4383,43 @@ case 'readVariableRuntime':
     return this.evaluateStructFields(raw, pointee.fields, pointee.typeDefs || this.dwarfInfo.typeDefs, address, parentExpr, _depth, watchContext);
   }
 
+  private async evaluateArrayChildren(
+    raw: Uint8Array,
+    count: number,
+    typeOffset: string,
+    elementSize: number,
+    address: number,
+    expression: string,
+    depth: number,
+    watchContext?: WatchEvaluationContext,
+  ): Promise<WatchValue[]> {
+    const elementType = this.resolveDwarfType(typeOffset);
+    if (elementType?.kind === 'array' && !elementType.byteSize) return [];
+    const available = Math.min(count, Math.floor(raw.length / elementSize));
+    const children: WatchValue[] = [];
+    const kind = elementType?.kind;
+    const hasStructure = kind === 'array' || kind === 'struct' || kind === 'union' || kind === 'pointer';
+    const typeName = this.getDwarfTypeName(typeOffset);
+    for (let index = 0; index < available; index++) {
+      this.throwIfEvaluationCancelled(watchContext);
+      const name = `[${index}]`;
+      const byteOffset = index * elementSize;
+      if (hasStructure) {
+        const field = { name, typeOffset, byteOffset };
+        children.push(await this.evaluateSingleField(raw, field, this.dwarfInfo.typeDefs, address, expression, depth, watchContext));
+      } else {
+        children.push({
+          expression: name,
+          evaluateName: `${expression}${name}`,
+          ...this.formatScalarValue(raw.subarray(byteOffset, byteOffset + elementSize), elementSize, elementType),
+          address: address + byteOffset,
+          typeName,
+        });
+      }
+    }
+    return children;
+  }
+
   private async evaluateSingleField(
     raw: Uint8Array,
     field: DwarfField,
@@ -4525,7 +4431,9 @@ case 'readVariableRuntime':
   ): Promise<WatchValue> {
     this.throwIfEvaluationCancelled(watchContext);
     const addr = baseAddress + field.byteOffset;
-    const evaluateName = parentExpr ? `${parentExpr}.${field.name}` : field.name;
+    const evaluateName = parentExpr
+      ? `${parentExpr}${field.name.startsWith('[') ? '' : '.'}${field.name}`
+      : field.name;
     const resolved = this.resolveDwarfType(field.typeOffset);
     const resolvedKind = resolved?.kind || '';
     const resolvedName = resolved?.name || '';
@@ -4575,81 +4483,10 @@ case 'readVariableRuntime':
           hasChildren: count > 0,
         };
       }
-      const arrRaw = raw.length >= field.byteOffset + totalBytes
-        ? raw.slice(field.byteOffset, field.byteOffset + totalBytes)
-        : new Uint8Array(0);
-
-      const children: WatchValue[] = [];
-      for (let i = 0; i < count; i++) {
-        this.throwIfEvaluationCancelled(watchContext);
-        const elemAddr = addr + i * elemSize;
-        const elemRawOffset = i * elemSize;
-        if ((elemType?.kind === 'struct' || elemType?.kind === 'union') && elemType.fields) {
-          const childRaw = arrRaw.slice(elemRawOffset, elemRawOffset + elemSize);
-          const elementExpression = `${evaluateName}[${i}]`;
-          const structChildren = this.shouldExpandWatchNode(elementExpression, watchContext)
-            ? await this.evaluateStructFields(childRaw, elemType.fields, elemType.typeDefs || this.dwarfInfo.typeDefs, elemAddr, elementExpression, _depth, watchContext)
-            : undefined;
-          children.push({
-            expression: `[${i}]`,
-            evaluateName: `${evaluateName}[${i}]`,
-            value: structChildren?.[0]?.value ?? 0,
-            display: structChildren
-              ? `${elemType.name || 'struct'} { ${structChildren.map(c => `${c.expression}=${c.display}`).join(', ')} }`
-              : (elemType.name || 'struct'),
-            hex: '',
-            address: elemAddr,
-            typeName: elemTypeName,
-            hasChildren: elemType.fields.length > 0,
-            children: structChildren,
-          });
-        } else {
-          const end = Math.min(elemRawOffset + elemSize, arrRaw.length);
-          const elemRaw = arrRaw.slice(elemRawOffset, end);
-          const isFloatArrElem = this.isFloatType(elemType);
-          let value: number | string;
-          let display: string;
-          let hex: string;
-          let exactValue: string | undefined;
-          let numericValueExact: boolean | undefined;
-          if (isFloatArrElem && elemRaw.length >= elemSize) {
-            value = this.readBytesAsFloat(elemRaw, elemSize);
-            display = elemSize === 8 ? `${value.toExponential(6)}` : `${value.toFixed(6)}`;
-            hex = `0x${Array.from(elemRaw).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
-          } else {
-            const formatted = this.formatScalarValue(elemRaw, elemSize, elemType);
-            value = formatted.value;
-            display = formatted.display;
-            hex = formatted.hex;
-            exactValue = formatted.exactValue;
-            numericValueExact = formatted.numericValueExact;
-          }
-          if (this.isFunctionPointerType(elemType) && typeof value === 'number') {
-            display = this.formatFunctionPointer(value);
-          }
-          const elementExpression = `${evaluateName}[${i}]`;
-          const pointerHasChildren = elemType?.kind === 'pointer'
-            && !!elemType.typeOffset
-            && this.pointerTargetHasChildren(elemType.typeOffset);
-          const pointerValue = typeof value === 'number' ? value : null;
-          const pointerChildren = pointerHasChildren && pointerValue && this.shouldExpandWatchNode(elementExpression, watchContext)
-            ? await this.evaluatePointerChildren(pointerValue >>> 0, elemType!.typeOffset!, elementExpression, _depth + 1, watchContext)
-            : undefined;
-          children.push({
-            expression: `[${i}]`,
-            evaluateName: `${evaluateName}[${i}]`,
-            value,
-            display: elemType?.kind === 'pointer' && !this.isFunctionPointerType(elemType) && typeof value === 'number' ? this.formatAddress(value) : display,
-            hex,
-            exactValue,
-            numericValueExact,
-            address: elemAddr,
-            typeName: elemTypeName,
-            hasChildren: pointerHasChildren,
-            children: pointerChildren,
-          });
-        }
-      }
+      const arrRaw = raw.subarray(field.byteOffset, field.byteOffset + totalBytes);
+      const children = await this.evaluateArrayChildren(
+        arrRaw, count, elemTypeOffset || '', elemSize, addr, evaluateName, _depth, watchContext,
+      );
 
       return {
         expression: field.name,
@@ -4667,30 +4504,12 @@ case 'readVariableRuntime':
     }
 
     const fieldSize = resolvedByteSize || 4;
-    const fieldEnd = Math.min(field.byteOffset + fieldSize, raw.length);
-    const fieldRaw = raw.slice(field.byteOffset, fieldEnd);
-
-    const isFloat = this.isFloatType(resolved);
-
-    let value: number | string;
-    let display: string;
-    let hex: string;
-    let exactValue: string | undefined;
-    let numericValueExact: boolean | undefined;
-    if (isFloat && fieldRaw.length >= fieldSize) {
-      value = this.readBytesAsFloat(fieldRaw, fieldSize);
-      display = fieldSize === 8 ? `${value.toExponential(6)}` : `${value.toFixed(6)}`;
-      hex = `0x${Array.from(fieldRaw).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
-    } else {
-      const formatted = this.formatScalarValue(fieldRaw, fieldSize, resolved);
-      value = formatted.value;
-      display = formatted.display;
-      hex = formatted.hex;
-      exactValue = formatted.exactValue;
-      numericValueExact = formatted.numericValueExact;
-    }
-    if (this.isFunctionPointerType(resolved) && typeof value === 'number') {
-      display = this.formatFunctionPointer(value);
+    const fieldRaw = raw.subarray(field.byteOffset, field.byteOffset + fieldSize);
+    const formatted = this.formatScalarValue(fieldRaw, fieldSize, resolved);
+    const { value } = formatted;
+    let display = formatted.display;
+    if (resolvedKind === 'pointer' && typeof value === 'number') {
+      display = this.isFunctionPointerType(resolved) ? this.formatFunctionPointer(value) : this.formatAddress(value);
     }
 
     const pointerHasChildren = resolvedKind === 'pointer'
@@ -4704,11 +4523,8 @@ case 'readVariableRuntime':
     return {
       expression: field.name,
       evaluateName,
-      value,
-      display: resolvedKind === 'pointer' && !this.isFunctionPointerType(resolved) && typeof value === 'number' ? this.formatAddress(value) : display,
-      hex,
-      exactValue,
-      numericValueExact,
+      ...formatted,
+      display,
       address: addr,
       typeName: resolvedTypeName,
       hasChildren: pointerHasChildren,

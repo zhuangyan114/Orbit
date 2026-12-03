@@ -44,6 +44,26 @@ describe('parseDwarfTypeInfo extended scalar metadata', () => {
     });
   });
 
+  it('recognizes a zero indirect string offset and preserves unsigned enum encoding', async () => {
+    fixture.info += `
+ <1><50>: Abbrev Number: 2 (DW_TAG_enumeration_type)
+    <51>   DW_AT_name        : Flags
+    <52>   DW_AT_encoding    : 7 (unsigned)
+    <53>   DW_AT_byte_size   : 4
+ <2><54>: Abbrev Number: 3 (DW_TAG_enumerator)
+    <55>   DW_AT_name        : HIGH
+    <56>   DW_AT_const_value : 2147483648
+ <1><60>: Abbrev Number: 5 (DW_TAG_variable)
+    <61>   DW_AT_name        : (indirect string, offset: 0): flags
+    <62>   DW_AT_type        : <0x50>
+    <63>   DW_AT_location    : 5 byte block: 3 0 1 0 20 (DW_OP_addr: 20000100)
+`;
+    const dwarf = await parseDwarfTypeInfo('fixture.elf');
+    expect(dwarf.varToType.get('flags')).toBe('0x50');
+    expect(dwarf.globals).toContainEqual(expect.objectContaining({ name: 'flags', address: 0x20000100 }));
+    expect(dwarf.typeDefs.get('0x50')).toMatchObject({ encoding: '7 (unsigned)' });
+  });
+
   it('records subroutine types for function-pointer resolution', async () => {
     const dwarf = await parseDwarfTypeInfo('fixture.elf');
     expect(dwarf.typeDefs.get('0x30')).toMatchObject({

@@ -106,6 +106,99 @@ describe('OzoneBackend realtime variables', () => {
     expect(value).toMatchObject({ value: 2, display: '0x00000002 (2, DAP06_RUN)' });
   });
 
+  it('decodes the same float and double bits in arrays, explicit dereferences, and fast samples', async () => {
+    const backend = new OzoneBackend();
+    const internal = backend as unknown as BackendInternals;
+    const base = 0x20000100;
+    const raw = Buffer.alloc(24);
+    raw.writeFloatLE(1.25);
+    raw.writeFloatLE(-2.5, 4);
+    raw.writeDoubleLE(1.25, 8);
+    raw.writeDoubleLE(-2.5, 16);
+    internal.targetReadMemory = async (address, size) => raw.subarray(address - base, address - base + size);
+    internal.symbols = [
+      { name: 'floats', address: base, size: 8 },
+      { name: 'doubles', address: base + 8, size: 16 },
+    ];
+    internal.dwarfInfo = {
+      varToType: new Map([['floats', 'floats'], ['doubles', 'doubles']]),
+      typeDefs: new Map([
+        ['floats', { name: '', kind: 'array', byteSize: 8, typeOffset: 'float', arrayCount: 2 }],
+        ['doubles', { name: '', kind: 'array', byteSize: 16, typeOffset: 'double', arrayCount: 2 }],
+        ['float', { name: 'float', kind: 'base', byteSize: 4, encoding: 'float' }],
+        ['double', { name: 'double', kind: 'base', byteSize: 8, encoding: 'float' }],
+      ]),
+    };
+
+    const float = { value: -2.5, display: '-2.500000', hex: '0xC0200000', typeName: 'float' };
+    const double = { value: -2.5, display: '-2.500000e+0', hex: '0xC004000000000000', typeName: 'double' };
+    for (const [expression, expected, address] of [['floats', float, base + 4], ['doubles', double, base + 16]] as const) {
+      await expect(backend.execute({
+        cmd: 'evaluateExpression', expression, force: true, expandedExpressions: [expression],
+      })).resolves.toMatchObject({ ok: true, data: { children: [expect.anything(), { ...expected, address }] } });
+      for (const indexed of [`${expression}[1]`, `*(${expected.typeName}*)0x${address.toString(16)}`]) {
+        await expect(backend.execute({ cmd: 'evaluateExpression', expression: indexed, force: true }))
+          .resolves.toMatchObject({ ok: true, data: { ...expected, address } });
+      }
+    }
+    const planned = await backend.execute({ cmd: 'prepareFastDataSampling', expressions: ['floats[1]', 'doubles[1]'] });
+    if (!planned.ok) throw new Error(planned.error);
+    const specs = (planned.data as Array<{ spec: any }>).map(item => item.spec);
+    await expect(backend.execute({ cmd: 'readFastDataSampling', specs, priority: 'watch' }))
+      .resolves.toMatchObject({ ok: true, data: [float, double] });
+  });
+
+  it('keeps rows of global and member arrays expandable and decodes indexed leaves', async () => {
+    const backend = new OzoneBackend();
+    const internal = backend as unknown as BackendInternals;
+    const base = 0x20000100;
+    const raw = Buffer.alloc(24);
+    [1.25, -2.5, 0.125, 4, -5, 6].forEach((value, index) => raw.writeFloatLE(value, index * 4));
+    internal.targetReadMemory = async (address, size) => raw.subarray(address - base, address - base + size);
+    internal.symbols = [
+      { name: 'matrix', address: base, size: 24 },
+      { name: 'group', address: base, size: 24 },
+    ];
+    internal.dwarfInfo = {
+      varToType: new Map([['matrix', 'matrix'], ['group', 'group']]),
+      typeDefs: new Map([
+        ['matrix', { name: '', kind: 'array', byteSize: 24, typeOffset: 'row', arrayCount: 2 }],
+        ['row', { name: '', kind: 'array', byteSize: 12, typeOffset: 'float', arrayCount: 3 }],
+        ['float', { name: 'float', kind: 'base', byteSize: 4, encoding: 'float' }],
+        ['group', { name: 'Group', kind: 'struct', byteSize: 24, fields: [{ name: 'samples', byteOffset: 0, typeOffset: 'matrix' }] }],
+      ]),
+    };
+
+    const leaf = { value: -5, display: '-5.000000', hex: '0xC0A00000', address: base + 16 };
+    const rows = [
+      { expression: '[0]', hasChildren: true },
+      { expression: '[1]', typeName: 'float[3]', address: base + 12, children: [expect.anything(), leaf, expect.anything()] },
+    ];
+    const matrix = await backend.execute({
+      cmd: 'evaluateExpression', expression: 'matrix', force: true, expandedExpressions: ['matrix', 'matrix[1]'],
+    });
+    expect(matrix).toMatchObject({ ok: true, data: { children: rows } });
+    if (!matrix.ok) throw new Error(matrix.error);
+    expect((matrix.data as { children: Array<{ children?: unknown }> }).children[0].children).toBeUndefined();
+    await expect(backend.execute({
+      cmd: 'evaluateExpression', expression: 'group', force: true, expandedExpressions: ['group', 'group.samples', 'group.samples[1]'],
+    })).resolves.toMatchObject({ ok: true, data: { children: [{ expression: 'samples', children: rows }] } });
+    await expect(backend.execute({
+      cmd: 'evaluateExpression', expression: 'matrix[1]', force: true, expandedExpressions: ['matrix[1]'],
+    })).resolves.toMatchObject({ ok: true, data: { children: rows[1].children, address: base + 12 } });
+    for (const expression of ['matrix[1][1]', 'group.samples[1][1]']) {
+      await expect(backend.execute({ cmd: 'evaluateExpression', expression, force: true }))
+        .resolves.toMatchObject({ ok: true, data: leaf });
+    }
+  });
+
+  it('keeps unsigned enum values with the high bit set', () => {
+    const value = formatScalar(new OzoneBackend(), [0, 0, 0, 0x80], 4, {
+      kind: 'enum', encoding: 'unsigned', enumerators: [{ name: 'HIGH', value: '2147483648' }],
+    });
+    expect(value).toMatchObject({ value: 2147483648, display: '0x80000000 (2147483648, HIGH)' });
+  });
+
   it('preserves enum, boolean, and character formatting through fast sampling', async () => {
     const backend = new OzoneBackend();
     const internal = backend as unknown as BackendInternals;

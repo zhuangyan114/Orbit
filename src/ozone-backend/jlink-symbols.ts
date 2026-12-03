@@ -220,7 +220,7 @@ function parseDwarfOutput(stdout: string): { dies: any[]; errors: string[] } {
     if (attrMatch) {
       const attrName = attrMatch[1];
       let attrValue = attrMatch[2].trim();
-      const indirectMatch = attrValue.match(/^\(indirect string, offset: 0x[0-9a-fA-F]+\):\s*(.+)$/);
+      const indirectMatch = attrValue.match(/^\(indirect string, offset: (?:0x)?[0-9a-fA-F]+\):\s*(.+)$/);
       if (indirectMatch) {
         attrValue = indirectMatch[1];
       } else if (attrValue.startsWith('<') && attrValue.includes('>')) {
@@ -448,6 +448,7 @@ export async function parseDwarfTypeInfo(elfPath: string): Promise<DwarfInfo> {
           byteSize: parseInt(die.attrs.DW_AT_byte_size) || 0,
           kind: 'enum',
           enumerators,
+          encoding: die.attrs.DW_AT_encoding,
         });
       }
 

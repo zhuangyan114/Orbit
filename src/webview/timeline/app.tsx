@@ -47,6 +47,7 @@ const V_DIV = 6;
 const SUB_DIV = 5;
 const VARIABLE_LIST_WIDTH = 181;
 const PLOT_LEFT_MARGIN = 12;
+const PLOT_RIGHT_MARGIN = 12;
 const PLOT_TOP_MARGIN = 8;
 const EXPORT_ROW_PADDING = 3;
 const RANGE_REFRESH_MS = 16;
@@ -102,12 +103,11 @@ export function TimelineApp() {
       <button style={iconBtnStyle} title="打开 CSV 为新标签" onClick={() => vscode.postMessage({ command: 'openCsv' })}>＋ 打开 CSV</button>
       <button style={iconBtnStyle} onClick={() => vscode.postMessage({ command: 'recoverRecord' })}>恢复记录</button>
     </GroupTabs>
-    {active && <TimelinePlot key={active.tab.id + ':' + activation} boot={active} kind={activeInfo.kind}
-      samplingEnabled={activeInfo.samplingEnabled} running={activeInfo.running} />}
+    {active && <TimelinePlot key={active.tab.id + ':' + activation} boot={active} kind={activeInfo.kind} />}
   </div>;
 }
 
-function TimelinePlot({ boot, kind, samplingEnabled, running }: { boot: any; kind: TimelineTab['kind']; samplingEnabled?: boolean; running?: boolean }) {
+function TimelinePlot({ boot, kind }: { boot: any; kind: TimelineTab['kind'] }) {
   const sendMessage = (message: any) => vscode.postMessage({ ...message, tabId: boot.tab.id, recordId: boot.tab.recordId });
   const [cursorA, setCursorA] = useState<number | null>(boot.cursorA_ms ?? null);
   const [cursorB, setCursorB] = useState<number | null>(boot.cursorB_ms ?? null);
@@ -516,7 +516,7 @@ function TimelinePlot({ boot, kind, samplingEnabled, running }: { boot: any; kin
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const margin = { top: PLOT_TOP_MARGIN, right: 12, bottom: 28, left: PLOT_LEFT_MARGIN };
+    const margin = { top: PLOT_TOP_MARGIN, right: PLOT_RIGHT_MARGIN, bottom: 28, left: PLOT_LEFT_MARGIN };
     const plotW = W - margin.left - margin.right;
     const plotH = H - margin.top - margin.bottom;
     if (plotW < 20 || plotH < 20) return;
@@ -839,7 +839,7 @@ function TimelinePlot({ boot, kind, samplingEnabled, running }: { boot: any; kin
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const margin = { top: PLOT_TOP_MARGIN, right: 12, bottom: 28, left: PLOT_LEFT_MARGIN };
+    const margin = { top: PLOT_TOP_MARGIN, right: PLOT_RIGHT_MARGIN, bottom: 28, left: PLOT_LEFT_MARGIN };
     const plotW = rect.width - margin.left - margin.right;
     const plotH = rect.height - margin.top - margin.bottom;
     if (plotW <= 0) return;
@@ -1065,28 +1065,20 @@ function TimelinePlot({ boot, kind, samplingEnabled, running }: { boot: any; kin
         timePerDiv={timePerDiv} autoFollow={autoFollow} onToggleFollow={onToggleFollow}
         onSetTimePerDiv={onSetTimePerDiv}
       />
-      <div style={{ display: 'grid', gridTemplateColumns: `${VARIABLE_LIST_WIDTH}px minmax(0, 1fr)`, alignItems: 'center', padding: `${EXPORT_ROW_PADDING}px 0`, fontSize: 11 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, paddingLeft: 8, whiteSpace: 'nowrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: `${EXPORT_ROW_PADDING}px 0`, fontSize: 11 }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, gap: 4, paddingLeft: 8, whiteSpace: 'nowrap' }}>
           <button style={iconBtnStyle} onClick={() => { saveState(); sendMessage({ command: 'saveCsv', scope: 'all' }); }}>保存全部 CSV</button>
           <button style={iconBtnStyle} disabled={cursorA === null || cursorB === null} onClick={() => { saveState(); sendMessage({ command: 'saveCsv', scope: 'selection' }); }}>保存 A/B 区间</button>
           <button style={iconBtnStyle} disabled={cursorA === null && cursorB === null}
             onClick={() => sendMessage({ command: 'clockLinkToTrace', cursors: cursorRef.current })}>定位到 RTOS Trace</button>
         </div>
-        <div style={{ display: 'flex', alignItems: 'baseline', alignSelf: 'end', gap: 8, paddingLeft: PLOT_LEFT_MARGIN, minWidth: 0, position: 'relative', top: PLOT_TOP_MARGIN + EXPORT_ROW_PADDING - 3, zIndex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', alignSelf: 'end', flex: 1, gap: 8, paddingRight: PLOT_RIGHT_MARGIN, minWidth: 0, position: 'relative', top: PLOT_TOP_MARGIN + EXPORT_ROW_PADDING - 3, zIndex: 1 }}>
           {clockLinkNotice && <span role="status" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={clockLinkNotice}>{clockLinkNotice}</span>}
-          <span title={kind === 'history' ? '平均采样率' : '实时采样率'} aria-label={kind === 'history' ? '平均采样率' : '实时采样率'} style={{ display: 'inline-flex', flexShrink: 0, gap: 0, color: 'var(--vscode-descriptionForeground, #aaa)', fontFamily: 'monospace', fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
-            <span style={{ display: 'inline-block', minWidth: '4ch' }}>{kind === 'live' ? sampleRateHz.toFixed(0) : kind === 'history' ? averageSampleRateHz?.toFixed(0) ?? '—' : '—'}</span>
+          {rangeError && <span role="alert" style={{ color: 'var(--vscode-errorForeground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={rangeError}>{rangeError}</span>}
+          <span title={kind === 'history' ? '平均采样率' : '实时采样率'} aria-label={kind === 'history' ? '平均采样率' : '实时采样率'} style={{ display: 'inline-flex', flexShrink: 0, gap: '0.4ch', color: 'var(--vscode-descriptionForeground, #aaa)', fontFamily: 'monospace', fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+            <span style={{ display: 'inline-block', minWidth: '4ch', textAlign: 'right' }}>{kind === 'live' ? sampleRateHz.toFixed(0) : kind === 'history' ? averageSampleRateHz?.toFixed(0) ?? '—' : '—'}</span>
             <span>Hz</span>
           </span>
-          {samplingEnabled !== undefined && <span role="status" style={{ fontSize: 9, opacity: 0.65, whiteSpace: 'nowrap',
-            color: samplingEnabled && running ? 'var(--vscode-charts-green, #4ec9b0)' : 'var(--vscode-descriptionForeground, #aaa)' }}>
-            {samplingEnabled ? running ? '采样已启用' : '等待调试' : '采样已关闭'}
-          </span>}
-          {debugSessions.length > 0 && <span aria-label="调试分段" style={{ fontSize: 9, opacity: 0.65, color: '#e5a348', whiteSpace: 'nowrap' }}
-            title={debugSessions.map((session, index) => `第${index + 1}次 ${session.name} ${new Date(session.startedAtUtc).toLocaleString()}`).join('\n')}>
-            共 {debugSessions.length} 次调试
-          </span>}
-          {rangeError && <span role="alert" style={{ color: 'var(--vscode-errorForeground)' }}>{rangeError}</span>}
         </div>
       </div>
       <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>

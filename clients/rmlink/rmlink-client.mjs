@@ -29,9 +29,27 @@ export function decodeCaptureFrame(frame) {
   return {...result, values:Array.from({length:(r.length-56)/4},(_,i)=>r.readUInt32LE(56+i*4))};
 }
 
+const DEFAULT_API_PORT = 3243;
+
+async function readApiPort(stateDirectory) {
+  try {
+    const endpoint = JSON.parse(await readFile(join(stateDirectory, 'service-endpoint.json'), 'utf8'));
+    if (endpoint?.version === 1 && Number.isInteger(endpoint.port) && endpoint.port >= 1 && endpoint.port <= 65535) {
+      return endpoint.port;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+  }
+  return DEFAULT_API_PORT;
+}
+
 export class RMLinkClient {
-  constructor({ port = 3243, stateDirectory = join(process.env.USERPROFILE, '.rmlink'), onLost = () => {} } = {}) {
-    this.base = `http://127.0.0.1:${port}/v1`;
+  constructor({ port, stateDirectory = join(process.env.USERPROFILE, '.rmlink'), onLost = () => {} } = {}) {
+    if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+      throw new RangeError('Invalid RMLink API port');
+    }
+    this.configuredPort = port;
+    this.base = `http://127.0.0.1:${port ?? DEFAULT_API_PORT}/v1`;
     this.stateDirectory = stateDirectory;
     this.onLost = onLost;
     this.session = null;
@@ -57,8 +75,27 @@ export class RMLinkClient {
     return result;
   }
   async init() {
+    if (this.session) return this.request('GET', '/status');
     this.token = JSON.parse(await readFile(join(this.stateDirectory, 'connector.json'), 'utf8')).token;
-    return this.request('GET', '/status');
+    const port = this.configuredPort ?? await readApiPort(this.stateDirectory);
+    const checkStatus = async (apiPort) => {
+      this.base = `http://127.0.0.1:${apiPort}/v1`;
+      const status = await this.request('GET', '/status', undefined, 2000);
+      if (!Array.isArray(status?.devices)) throw new Error('Invalid RMLink service status');
+      return status;
+    };
+    try {
+      return await checkStatus(port);
+    } catch (error) {
+      if (this.configuredPort !== undefined || port === DEFAULT_API_PORT) throw error;
+      // A crashed Connector can leave a stale endpoint during a downgrade.
+      try {
+        return await checkStatus(DEFAULT_API_PORT);
+      } catch {
+        this.base = `http://127.0.0.1:${port}/v1`;
+        throw error;
+      }
+    }
   }
   async open(deviceId) {
     if (this.session) throw new Error('RMLink session already open');

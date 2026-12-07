@@ -2,6 +2,7 @@ import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { extractEditableWatchValue, parseWatchValueInput } from '../watch-value-input';
 import { stripHanCharacters } from '../../utils/watch-expression-validation';
 import { GroupTabs } from '../group-tabs';
+import type { WatchValue } from '../../ozone-backend/types';
 
 interface VSCODE_API { postMessage(message: any): void; }
 declare function acquireVsCodeApi(): VSCODE_API;
@@ -20,8 +21,8 @@ interface WatchEntry {
   children?: WatchEntry[];
 }
 
-function mapResult(r: any, parentExpr?: string): WatchEntry {
-  const isCompound = !!r.hasChildren || !!(r.children && r.children.length > 0);
+export function mapResult(r: WatchValue, parentExpr?: string): WatchEntry {
+  const isExpandable = !!r.hasChildren || !!r.children?.length;
   const label = String(r.expression ?? '');
   const fullExpr = parentExpr
     ? (label.startsWith('[') ? `${parentExpr}${label}` : `${parentExpr}.${label}`)
@@ -31,12 +32,12 @@ function mapResult(r: any, parentExpr?: string): WatchEntry {
     label,
     value: r.error
       ? (r.error === 'running' ? 'Running...' : r.error)
-      : (isCompound ? `0x${(r.address || 0).toString(16).toUpperCase()}` : r.display),
+      : (isExpandable ? `0x${(r.pointeeAddress ?? r.address ?? 0).toString(16).toUpperCase()}` : r.display),
     typeName: r.typeName,
     address: r.address,
     error: r.error,
-    hasChildren: isCompound,
-    children: Array.isArray(r.children) ? r.children.map((c: any) => mapResult(c, fullExpr)) : undefined,
+    hasChildren: isExpandable,
+    children: Array.isArray(r.children) ? r.children.map(c => mapResult(c, fullExpr)) : undefined,
   };
 }
 
@@ -90,7 +91,7 @@ export function WatchApp() {
           setGroups(msg.groups || []);
           break;
         case 'watchResults': {
-          const incoming: WatchEntry[] = (msg.results || []).map((r: any) => mapResult(r));
+          const incoming: WatchEntry[] = (msg.results || []).map((r: WatchValue) => mapResult(r));
           const incomingMap = new Map(incoming.map(r => [r.expression, r]));
           const changed = new Set<string>();
           const walk = (entries: WatchEntry[]) => {

@@ -674,45 +674,75 @@ describe('OzoneBackend realtime variables', () => {
     expect(reads).toEqual([0x2000721c, 0x20001000]);
   });
 
-  it('does not chase nested pointer children unless that exact Watch path is expanded', async () => {
+  it('reports pointer values and follows only expanded non-null Watch pointers', async () => {
     const backend = new OzoneBackend();
     const internal = backend as unknown as BackendInternals;
     const reads: number[] = [];
-    internal.symbols = [{ name: 'root', address: 0x20000000, size: 4 }];
+    internal.symbols = [
+      { name: 'root', address: 0x20000000, size: 4 },
+      { name: 'null_root', address: 0x20000004, size: 4 },
+    ];
     internal.dwarfInfo = {
-      varToType: new Map([['root', 'root-pointer']]),
+      varToType: new Map([['root', 'root-pointer'], ['null_root', 'root-pointer']]),
       typeDefs: new Map([
         ['root-pointer', { name: 'Root_t*', byteSize: 4, kind: 'pointer', typeOffset: 'root-struct' }],
         ['root-struct', {
-          name: 'Root_t', byteSize: 4, kind: 'struct',
-          fields: [{ name: 'next', typeOffset: 'next-pointer', byteOffset: 0 }],
+          name: 'Root_t', byteSize: 8, kind: 'struct',
+          fields: [
+            { name: 'next', typeOffset: 'next-pointer', byteOffset: 0 },
+            { name: 'empty', typeOffset: 'next-pointer', byteOffset: 4 },
+          ],
         }],
         ['next-pointer', { name: 'Next_t*', byteSize: 4, kind: 'pointer', typeOffset: 'next-struct' }],
         ['next-struct', {
           name: 'Next_t', byteSize: 4, kind: 'struct',
-          fields: [{ name: 'value', typeOffset: 'float-type', byteOffset: 0 }],
+          fields: [{ name: 'value', typeOffset: 'int-type', byteOffset: 0 }],
         }],
-        ['float-type', { name: 'float', byteSize: 4, kind: 'base', encoding: 'float' }],
+        ['int-type', { name: 'int', byteSize: 4, kind: 'base', encoding: 'signed' }],
       ]),
     };
     internal.targetReadMemory = async address => {
       reads.push(address);
       if (address === 0x20000000) return Uint8Array.from([0x00, 0x10, 0x00, 0x20]);
-      if (address === 0x20001000) return Uint8Array.from([0x00, 0x20, 0x00, 0x20]);
-      if (address === 0x20002000) return Uint8Array.from([0x00, 0x00, 0x00, 0x40]);
+      if (address === 0x20000004) return new Uint8Array(4);
+      if (address === 0x20001000) return Uint8Array.from([0x00, 0x20, 0x00, 0x20, 0, 0, 0, 0]);
+      if (address === 0x20002000) return Uint8Array.from([42, 0, 0, 0]);
       return null;
     };
 
     const result = await backend.execute({
-      cmd: 'evaluateExpression', expression: 'root', force: true, expandedExpressions: ['root'],
+      cmd: 'evaluateExpression', expression: 'root', force: true, expandedExpressions: ['root', 'root.empty'],
     });
 
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(result.error);
-    expect(result.data).toEqual(expect.objectContaining({
-      children: [expect.objectContaining({ expression: 'next', hasChildren: true, children: undefined })],
-    }));
+    expect(result.data).toMatchObject({
+      address: 0x20000000,
+      pointeeAddress: 0x20001000,
+      hasChildren: true,
+      children: [
+        { expression: 'next', address: 0x20001000, pointeeAddress: 0x20002000, hasChildren: true, children: undefined },
+        { expression: 'empty', address: 0x20001004, pointeeAddress: 0, display: 'NULL', hasChildren: false, children: undefined },
+      ],
+    });
     expect(reads).toEqual([0x20000000, 0x20001000]);
+
+    reads.length = 0;
+    const expanded = await backend.execute({
+      cmd: 'evaluateExpression', expression: 'root', force: true, expandedExpressions: ['root', 'root.next', 'root.empty'],
+    });
+    expect(expanded).toMatchObject({ ok: true, data: { children: [
+      { expression: 'next', children: [{ expression: 'value', value: 42 }] },
+      { expression: 'empty', hasChildren: false },
+    ] } });
+    expect(reads).toEqual([0x20000000, 0x20001000, 0x20002000]);
+
+    reads.length = 0;
+    const nullRoot = await backend.execute({
+      cmd: 'evaluateExpression', expression: 'null_root', force: true, expandedExpressions: ['null_root'],
+    });
+    expect(nullRoot).toMatchObject({ ok: true, data: { pointeeAddress: 0, display: 'NULL', hasChildren: false, children: undefined } });
+    expect(reads).toEqual([0x20000004]);
   });
 
   it('expands struct pointers stored in a pointer array', async () => {
@@ -1064,5 +1094,47 @@ describe('OzoneBackend realtime variables', () => {
     expect(result.data).toEqual(expect.objectContaining({
       expression: 'kp', display: '1.250000', address: 0x20002000, typeName: 'float',
     }));
+  });
+
+  it('reads only the leaf bytes when evaluating a direct scalar struct field after a Watch write', async () => {
+    const backend = new OzoneBackend();
+    const internal = backend as unknown as BackendInternals;
+    const reads: Array<{ address: number; size: number }> = [];
+    internal.symbols = [{ name: 'roll', address: 0x20008000, size: 128 }];
+    internal.dwarfInfo = {
+      varToType: new Map([['roll', 'roll-type']]),
+      typeDefs: new Map([
+        ['roll-type', {
+          name: 'Roll_t', byteSize: 128, kind: 'struct',
+          fields: [
+            { name: 'output', typeOffset: 'float-type', byteOffset: 0 },
+            { name: 'pid', typeOffset: 'pid-type', byteOffset: 64 },
+          ],
+        }],
+        ['pid-type', {
+          name: 'Pid_t', byteSize: 16, kind: 'struct',
+          fields: [
+            { name: 'kp', typeOffset: 'float-type', byteOffset: 4 },
+          ],
+        }],
+        ['float-type', { name: 'float', byteSize: 4, kind: 'base', encoding: 'float' }],
+      ]),
+    };
+    internal.targetReadMemory = async (address, size) => {
+      reads.push({ address, size });
+      if (address === 0x20008044 && size === 4) return Uint8Array.from([0x00, 0x00, 0xA0, 0x3F]);
+      return null;
+    };
+
+    const result = await backend.execute({
+      cmd: 'evaluateExpression', expression: 'roll.pid.kp', force: true,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.error);
+    expect(result.data).toEqual(expect.objectContaining({
+      expression: 'kp', evaluateName: 'roll.pid.kp', display: '1.250000', address: 0x20008044, typeName: 'float',
+    }));
+    expect(reads).toEqual([{ address: 0x20008044, size: 4 }]);
   });
 });

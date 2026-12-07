@@ -765,4 +765,36 @@ describe('DapSession realtime variable arbitration', () => {
     expect(sent.find(message => message.request_seq === 2)?.success).toBe(true);
     expect(sent.some(message => message.event === 'stopped')).toBe(true);
   });
+
+  it('wakes a sleeping host sampling loop immediately when a Watch write finishes', async () => {
+    vi.useFakeTimers();
+    try {
+      const backend = {
+        async execute(command: any) {
+          if (command.cmd === 'setWatchValue') return { ok: true, data: { expression: command.expression, value: command.value } };
+          if (command.cmd === 'readFastDataSampling') return { ok: true, data: [] };
+          throw new Error(`Unexpected command: ${command.cmd}`);
+        },
+        dispose() {},
+      };
+      const session = new DapSession(backend as any);
+      const internal = session as any;
+      internal.setTargetRunning(true);
+      internal.dataSamplingActive = true;
+      internal.dataSamplingSpecs = [{ expression: 'counter', address: 0x20000000, size: 4 }];
+      internal.controlInProgress = true;
+
+      let sleepResolved = false;
+      const sleep = internal.sleepDataSampling(10).then(() => { sleepResolved = true; });
+      expect(internal.dataSamplingSleep).not.toBeNull();
+
+      internal.endControl();
+      await sleep;
+      expect(sleepResolved).toBe(true);
+      expect(internal.dataSamplingSleep).toBeNull();
+      internal.stopDataSampling();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

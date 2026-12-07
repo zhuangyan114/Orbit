@@ -3820,9 +3820,13 @@ case 'readVariableRuntime':
 
     const formatted = this.formatScalarValue(raw, readSize, resolvedType);
     const { value } = formatted;
-    const display = this.isFunctionPointerType(resolvedType) && typeof value === 'number'
-      ? this.formatFunctionPointer(value)
-      : formatted.display;
+    const pointeeAddress = resolvedType?.kind === 'pointer' && typeof value === 'number' ? value : undefined;
+    let display = formatted.display;
+    if (pointeeAddress === 0) {
+      display = 'NULL';
+    } else if (pointeeAddress !== undefined && this.isFunctionPointerType(resolvedType)) {
+      display = this.formatFunctionPointer(pointeeAddress);
+    }
     let typeName = '';
     if (varTypeOffset) {
       const tn = this.getDwarfTypeName(varTypeOffset);
@@ -3833,12 +3837,10 @@ case 'readVariableRuntime':
       log.eval(`read result value=${value} display="${display}"`);
     }
 
-    const pointerHasChildren = resolvedType?.kind === 'pointer'
-      && !!resolvedType.typeOffset
-      && this.pointerTargetHasChildren(resolvedType.typeOffset);
-    const pointerValue = typeof value === 'number' ? value : null;
-    const pointerChildren = pointerHasChildren && pointerValue && this.shouldExpandWatchNode(expression, watchContext)
-      ? await this.evaluatePointerChildren(pointerValue, resolvedType!.typeOffset!, expression, 1, watchContext)
+    const pointeeTypeOffset = resolvedType?.typeOffset;
+    const pointerHasChildren = !!pointeeAddress && !!pointeeTypeOffset && this.pointerTargetHasChildren(pointeeTypeOffset);
+    const pointerChildren = pointerHasChildren && this.shouldExpandWatchNode(expression, watchContext)
+      ? await this.evaluatePointerChildren(pointeeAddress, pointeeTypeOffset, expression, 1, watchContext)
       : undefined;
 
     return {
@@ -3846,6 +3848,7 @@ case 'readVariableRuntime':
       data: {
         expression, ...formatted, display,
         address: sym.address,
+        pointeeAddress,
         typeName,
         hasChildren: pointerHasChildren,
         children: pointerChildren,
@@ -3994,6 +3997,21 @@ case 'readVariableRuntime':
     const baseExpr = match[1].trim();
     const operator = match[2];
     const fieldName = match[3];
+    // Fast-read direct scalar struct fields (e.g. `roll.pid.kp`) using only the
+    // leaf bytes instead of reading the entire parent struct and its expanded
+    // sub-tree on every post-write Watch refresh.
+    const fastSpec = operator === '.' ? this.resolveFastDataSampleSpec(expression) : null;
+    if (fastSpec && !fastSpec.pointerAddress && !fastSpec.pointerChain?.length && fastSpec.format?.kind !== 'pointer') {
+      const raw = await this.evaluateReadMemory(fastSpec.address, fastSpec.size, watchContext);
+      if (raw && raw.length >= fastSpec.size) {
+        return {
+          ...this.formatSampleValue(fastSpec, raw, fastSpec.address),
+          expression: fieldName,
+          evaluateName: expression,
+        };
+      }
+      return null;
+    }
     let base = await this.evaluateCastStructExpression(baseExpr, watchContext);
     if (!base && !/^[A-Za-z_]\w*$/.test(baseExpr)) {
       // A field chain can itself be the base of a later member access, e.g.
@@ -4507,17 +4525,18 @@ case 'readVariableRuntime':
     const fieldRaw = raw.subarray(field.byteOffset, field.byteOffset + fieldSize);
     const formatted = this.formatScalarValue(fieldRaw, fieldSize, resolved);
     const { value } = formatted;
+    const pointeeAddress = resolvedKind === 'pointer' && typeof value === 'number' ? value : undefined;
     let display = formatted.display;
-    if (resolvedKind === 'pointer' && typeof value === 'number') {
-      display = this.isFunctionPointerType(resolved) ? this.formatFunctionPointer(value) : this.formatAddress(value);
+    if (pointeeAddress === 0) {
+      display = 'NULL';
+    } else if (pointeeAddress !== undefined) {
+      display = this.isFunctionPointerType(resolved) ? this.formatFunctionPointer(pointeeAddress) : this.formatAddress(pointeeAddress);
     }
 
-    const pointerHasChildren = resolvedKind === 'pointer'
-      && !!resolved?.typeOffset
-      && this.pointerTargetHasChildren(resolved.typeOffset);
-    const pointerValue = typeof value === 'number' ? value : null;
-    const pointerChildren = pointerHasChildren && pointerValue && this.shouldExpandWatchNode(evaluateName, watchContext)
-      ? await this.evaluatePointerChildren(pointerValue >>> 0, resolved!.typeOffset!, evaluateName, _depth + 1, watchContext)
+    const pointeeTypeOffset = resolved?.typeOffset;
+    const pointerHasChildren = !!pointeeAddress && !!pointeeTypeOffset && this.pointerTargetHasChildren(pointeeTypeOffset);
+    const pointerChildren = pointerHasChildren && this.shouldExpandWatchNode(evaluateName, watchContext)
+      ? await this.evaluatePointerChildren(pointeeAddress >>> 0, pointeeTypeOffset, evaluateName, _depth + 1, watchContext)
       : undefined;
 
     return {
@@ -4526,6 +4545,7 @@ case 'readVariableRuntime':
       ...formatted,
       display,
       address: addr,
+      pointeeAddress,
       typeName: resolvedTypeName,
       hasChildren: pointerHasChildren,
       children: pointerChildren,

@@ -1,12 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ activeDebugSession: undefined as any, warning: vi.fn(), terminate: undefined as any }));
+const state = vi.hoisted(() => ({
+  activeDebugSession: undefined as any,
+  warning: vi.fn(),
+  start: undefined as any,
+  activeChange: undefined as any,
+  terminate: undefined as any,
+  customEvent: undefined as any,
+}));
 vi.mock('vscode', () => ({
   debug: {
     get activeDebugSession() { return state.activeDebugSession; },
-    onDidChangeActiveDebugSession: () => ({ dispose() {} }),
+    onDidStartDebugSession: (callback: any) => { state.start = callback; return { dispose() {} }; },
+    onDidChangeActiveDebugSession: (callback: any) => { state.activeChange = callback; return { dispose() {} }; },
     onDidTerminateDebugSession: (callback: any) => { state.terminate = callback; return { dispose() {} }; },
-    onDidReceiveDebugSessionCustomEvent: () => ({ dispose() {} }),
+    onDidReceiveDebugSessionCustomEvent: (callback: any) => { state.customEvent = callback; return { dispose() {} }; },
   },
   workspace: {
     getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
@@ -301,5 +309,125 @@ describe('Timeline sampling rejection feedback', () => {
     // Release test state without sending a stop request to the fake session.
     (manager as any).remoteSampling = false;
     manager.dispose();
+  });
+
+  it('starts once across onDidStartDebugSession and onDidChangeActiveDebugSession without duplicating requests', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const customRequest = vi.fn(async (command: string) => {
+      if (command === 'dataSamplingStart') await gate;
+      return { ok: true };
+    });
+    const manager = new DataSamplingManager({ hasTargetConnection: false, execute: vi.fn() } as any);
+    try {
+      manager.setSamplingExpressions(['roll.output']);
+      manager.setExpressions(['roll.output']);
+      const session = { type: 'orbit', customRequest };
+      state.activeDebugSession = session;
+      state.start(session);
+      state.activeChange(session);
+      release();
+      await (manager as any).remoteTransition;
+      expect(customRequest).toHaveBeenCalledTimes(1);
+      expect(customRequest).toHaveBeenCalledWith('dataSamplingStart', expect.objectContaining({
+        entries: [expect.objectContaining({ expression: 'roll.output' })],
+      }));
+    } finally {
+      (manager as any).remoteSampling = false;
+      manager.dispose();
+    }
+  });
+
+  it('defers silently on SessionNotReady and starts automatically when orbitSessionReady arrives', async () => {
+    let attempts = 0;
+    const customRequest = vi.fn(async (command: string) => {
+      if (command === 'dataSamplingStart') {
+        attempts++;
+        return attempts === 1
+          ? { ok: false, deferred: true, errorCode: 'SessionNotReady', planned: [] }
+          : { ok: true, planned: [{ expression: 'roll.output', spec: { expression: 'roll.output', address: 0x20000100, size: 4 } }] };
+      }
+      return { ok: true };
+    });
+    const received = vi.fn();
+    const { manager, session } = fixture(customRequest);
+    manager.setOnSamples(received);
+    try {
+      manager.addExpression('roll.output');
+      await (manager as any).remoteTransition;
+      expect(state.warning).not.toHaveBeenCalled();
+      expect((manager as any).remoteSampling).toBe(false);
+
+      state.customEvent({ session, event: 'orbitSessionReady', body: { reason: 'launch' } });
+      await (manager as any).remoteTransition;
+      expect(customRequest).toHaveBeenCalledTimes(2);
+      expect((manager as any).remoteSampling).toBe(true);
+      expect((manager as any).remoteSession).toBe(session);
+
+      state.customEvent({
+        session,
+        event: 'ozoneDataSamples',
+        body: { snapshots: [{ expression: 'roll.output', data: [{ timestamp: 1, value: 3, display: '3' }] }] },
+      });
+      expect(received).toHaveBeenCalledOnce();
+    } finally {
+      (manager as any).remoteSampling = false;
+      manager.dispose();
+    }
+  });
+
+  it('re-syncs immediately when orbitSessionReady arrives while a deferred pre-launch request is still in flight', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let attempts = 0;
+    const customRequest = vi.fn(async (command: string) => {
+      if (command === 'dataSamplingStart') {
+        attempts++;
+        if (attempts === 1) {
+          await firstGate;
+          return { ok: false, deferred: true, errorCode: 'SessionNotReady', planned: [] };
+        }
+        return { ok: true };
+      }
+      return { ok: true };
+    });
+    const { manager, session } = fixture(customRequest);
+    try {
+      manager.addExpression('roll.output');
+      await Promise.resolve();
+      state.customEvent({ session, event: 'orbitSessionReady', body: { reason: 'launch' } });
+      releaseFirst();
+      await (manager as any).remoteTransition;
+      await Promise.resolve();
+      await (manager as any).remoteTransition;
+      expect(attempts).toBe(2);
+      expect((manager as any).remoteSampling).toBe(true);
+      expect(state.warning).not.toHaveBeenCalled();
+    } finally {
+      (manager as any).remoteSampling = false;
+      manager.dispose();
+    }
+  });
+
+  it('restarts remote sampling after orbitSessionReady signals a firmware-changed restart', async () => {
+    const customRequest = vi.fn(async () => ({ ok: true }));
+    const { manager, session } = fixture(customRequest);
+    try {
+      manager.addExpression('roll.output');
+      await (manager as any).remoteTransition;
+      expect(customRequest).toHaveBeenCalledTimes(1);
+
+      state.customEvent({
+        session,
+        event: 'orbitSessionReady',
+        body: { reason: 'restart', firmwareChanged: true, samplingStopped: true },
+      });
+      await (manager as any).remoteTransition;
+      expect(customRequest).toHaveBeenCalledTimes(2);
+      expect((manager as any).remoteSampling).toBe(true);
+    } finally {
+      (manager as any).remoteSampling = false;
+      manager.dispose();
+    }
   });
 });

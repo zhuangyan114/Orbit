@@ -39,8 +39,12 @@ export class DataSamplingManager {
   private sendIntervalMs = DEFAULT_SEND_INTERVAL_MS;
   private remoteSession: vscode.DebugSession | null = null;
   private remoteSampling = false;
+  private remoteStartKey = '';
+  private remoteStartingSession: vscode.DebugSession | null = null;
+  private remoteStartingKey = '';
   private samplingGeneration = 0;
   private endedSessions = new WeakSet<vscode.DebugSession>();
+  private readySessions = new WeakSet<vscode.DebugSession>();
   private remoteTransition: Promise<void> = Promise.resolve();
   private readonly disposables: vscode.Disposable[] = [];
   onExpressionsChanged: ((exprs: { expression: string; color: string }[]) => void) | null = null;
@@ -59,13 +63,25 @@ export class DataSamplingManager {
       }
       void this.syncSamplingMode();
     }));
+    const onStartDisposable = vscode.debug.onDidStartDebugSession?.(session => {
+      if (isOrbitDebugSessionType(session.type) && vscode.debug.activeDebugSession === session) {
+        void this.syncSamplingMode();
+      }
+    });
+    if (onStartDisposable) this.disposables.push(onStartDisposable);
     this.disposables.push(vscode.debug.onDidChangeActiveDebugSession(() => void this.syncSamplingMode()));
     this.disposables.push(vscode.debug.onDidTerminateDebugSession(session => {
       if (!isOrbitDebugSessionType(session.type)) return;
       this.endedSessions.add(session);
+      this.readySessions.delete(session);
+      if (this.remoteStartingSession === session) {
+        this.remoteStartingSession = null;
+        this.remoteStartingKey = '';
+      }
       if (this.remoteSession === session) {
         this.remoteSession = null;
         this.remoteSampling = false;
+        this.remoteStartKey = '';
       }
       void this.syncSamplingMode();
     }));
@@ -75,6 +91,18 @@ export class DataSamplingManager {
         && event.event === 'ozoneDataSamples') {
         const clock = event.body?.clock;
         this.acceptRemoteSamples(event.body?.snapshots || [], isTimelineLinkClock(clock) ? clock : undefined);
+      } else if (event.event === 'orbitSessionReady'
+        && isOrbitDebugSessionType(event.session.type)
+        && event.session === vscode.debug.activeDebugSession
+        && !this.endedSessions.has(event.session)) {
+        this.readySessions.add(event.session);
+        if (this.samplingEntries.length === 0) return;
+        const reason = event.body?.reason;
+        const needsRestart = reason === 'restart'
+          && (event.body?.firmwareChanged === true || event.body?.samplingStopped === true);
+        if (needsRestart || !(this.remoteSession === event.session && this.remoteSampling)) {
+          void this.syncSamplingMode(needsRestart);
+        }
       }
     }));
   }
@@ -207,9 +235,19 @@ export class DataSamplingManager {
 
   private _stopped = false;
 
-  private async syncSamplingMode() {
-    const generation = ++this.samplingGeneration;
+  private currentRemoteStartKey(): string {
+    return JSON.stringify({
+      entries: this.samplingEntries.map(entry => [entry.expression, entry.color]),
+      sampleIntervalMs: this.sampleIntervalMs,
+      sendIntervalMs: this.sendIntervalMs,
+    });
+  }
+
+  private async syncSamplingMode(force = false) {
     if (this.samplingEntries.length === 0) {
+      this.samplingGeneration++;
+      this.remoteStartingSession = null;
+      this.remoteStartingKey = '';
       await this.stopRemoteSampling();
       this.stopLocalSampling();
       return;
@@ -218,11 +256,29 @@ export class DataSamplingManager {
     const session = vscode.debug.activeDebugSession;
     if (session && isOrbitDebugSessionType(session.type)) {
       this.stopLocalSampling();
-      if (this.endedSessions.has(session)) { await this.stopRemoteSampling(); return; }
-      await this.startRemoteSampling(session, generation);
+      if (this.endedSessions.has(session)) {
+        this.samplingGeneration++;
+        this.remoteStartingSession = null;
+        this.remoteStartingKey = '';
+        await this.stopRemoteSampling();
+        return;
+      }
+      const startKey = this.currentRemoteStartKey();
+      if (!force
+        && ((this.remoteSampling && this.remoteSession === session && this.remoteStartKey === startKey)
+          || (this.remoteStartingSession === session && this.remoteStartingKey === startKey))) {
+        return;
+      }
+      const generation = ++this.samplingGeneration;
+      this.remoteStartingSession = session;
+      this.remoteStartingKey = startKey;
+      await this.startRemoteSampling(session, generation, startKey);
       return;
     }
 
+    this.samplingGeneration++;
+    this.remoteStartingSession = null;
+    this.remoteStartingKey = '';
     await this.stopRemoteSampling();
     if (!this.backend.hasTargetConnection) {
       this.stopLocalSampling();
@@ -237,20 +293,45 @@ export class DataSamplingManager {
     return task;
   }
 
-  private startRemoteSampling(session: vscode.DebugSession, generation: number) {
-    return this.enqueueRemoteTransition(() => this.startRemoteSamplingSerial(session, generation));
+  private startRemoteSampling(session: vscode.DebugSession, generation: number, startKey = this.currentRemoteStartKey()) {
+    return this.enqueueRemoteTransition(() => this.startRemoteSamplingSerial(session, generation, startKey));
   }
 
-  private async startRemoteSamplingSerial(session: vscode.DebugSession, generation: number) {
-    if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session) return;
+  private async startRemoteSamplingSerial(session: vscode.DebugSession, generation: number, startKey = this.currentRemoteStartKey()) {
+    if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session || this.endedSessions.has(session)) {
+      if (this.remoteStartingSession === session && this.remoteStartingKey === startKey) {
+        this.remoteStartingSession = null;
+        this.remoteStartingKey = '';
+      }
+      return;
+    }
     try {
       const response: any = await session.customRequest('dataSamplingStart', {
         entries: this.samplingEntries.map(e => ({ expression: e.expression, color: e.color })),
         sampleIntervalMs: this.sampleIntervalMs,
         sendIntervalMs: this.sendIntervalMs,
       });
-      if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session) {
+      if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session || this.endedSessions.has(session)) {
         try { await session.customRequest('dataSamplingStop', {}); } catch {}
+        return;
+      }
+      if (response?.deferred === true || response?.errorCode === 'SessionNotReady') {
+        this.remoteSession = null;
+        this.remoteSampling = false;
+        this.remoteStartKey = '';
+        if (this.remoteStartingSession === session && this.remoteStartingKey === startKey) {
+          this.remoteStartingSession = null;
+          this.remoteStartingKey = '';
+        }
+        // If `orbitSessionReady` arrived while this pre-launch request was in
+        // flight, immediately re-sync now that the session is ready.
+        if (this.readySessions.has(session)) {
+          queueMicrotask(() => {
+            if (vscode.debug.activeDebugSession === session && !this.endedSessions.has(session) && !this.remoteSampling) {
+              void this.syncSamplingMode(true);
+            }
+          });
+        }
         return;
       }
       const rejected = Array.isArray(response?.planned)
@@ -265,15 +346,22 @@ export class DataSamplingManager {
       }
       this.remoteSession = session;
       this.remoteSampling = true;
+      this.remoteStartKey = startKey;
     } catch (error) {
-      if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session) return;
+      if (generation !== this.samplingGeneration || vscode.debug.activeDebugSession !== session || this.endedSessions.has(session)) return;
       this.remoteSession = null;
       this.remoteSampling = false;
+      this.remoteStartKey = '';
       void vscode.window.showWarningMessage(
         `Timeline 采样启动失败：${error instanceof Error ? error.message : String(error)}`,
       );
       const activeSession = vscode.debug.activeDebugSession;
       if ((!activeSession || !isOrbitDebugSessionType(activeSession.type)) && !this.timer) this.startSampling();
+    } finally {
+      if (this.remoteStartingSession === session && this.remoteStartingKey === startKey) {
+        this.remoteStartingSession = null;
+        this.remoteStartingKey = '';
+      }
     }
   }
 
@@ -286,6 +374,7 @@ export class DataSamplingManager {
     const session = this.remoteSession;
     this.remoteSampling = false;
     this.remoteSession = null;
+    this.remoteStartKey = '';
     try { await session.customRequest('dataSamplingStop', {}); } catch {}
   }
 

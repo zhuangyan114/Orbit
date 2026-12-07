@@ -342,7 +342,14 @@ export class DapSession extends EventEmitter {
   private probeWatchStarting:Promise<void>|null=null;
   private probeWatchGeneration=0;
   private dataSamplingTimer: NodeJS.Immediate | null = null;
+  private dataSamplingSleep: { timer: NodeJS.Timeout; resolve: () => void } | null = null;
   private dataSamplingSendTimer: NodeJS.Timeout | null = null;
+  private rmlinkLiveWriteWindow: { maxGapMs: number; expiresAtMs: number; consumed: Set<string> } | null = null;
+  private initializeReceived = false;
+  private launchInFlight: Promise<void> | null = null;
+  private resolveLaunchInFlight: (() => void) | null = null;
+  private restartInFlight: Promise<void> | null = null;
+  private resolveRestartInFlight: (() => void) | null = null;
   private dataSamplingEntries: DapSamplingEntry[] = [];
   private dataSamplingSpecs: FastDataSampleSpec[] = [];
   private dataSamplingPending = new Map<string, DataPoint[]>();
@@ -462,6 +469,7 @@ export class DapSession extends EventEmitter {
       this.cancelTargetReadGateWaiters();
       this.cancelActiveTargetReads('target connection lost');
       this.stopDataSampling();
+      this.finishLifecycleBarriers();
       this.stopRttLogPolling(false);
       this.rttCoordinator?.dispose(false);
       this.stopPolling();
@@ -500,6 +508,7 @@ export class DapSession extends EventEmitter {
       this.cancelTargetReadGateWaiters();
       this.cancelActiveTargetReads('launch failed');
       this.stopDataSampling();
+      this.finishLifecycleBarriers();
       this.stopRttLogPolling(false);
       this.rttCoordinator?.dispose(false);
       this.stopPolling();
@@ -597,7 +606,67 @@ export class DapSession extends EventEmitter {
   private endControl() {
     this.controlInProgress = false;
     this.dispatchTargetReadWaiters();
+    this.wakeDataSamplingLoop();
     this.rttCoordinator?.onControlEnded();
+  }
+
+  private beginLaunchBarrier(): () => void {
+    this.resolveLaunchInFlight?.();
+    let resolve!: () => void;
+    const promise = new Promise<void>(next => { resolve = next; });
+    this.launchInFlight = promise;
+    const finish = () => {
+      if (this.launchInFlight === promise) {
+        this.launchInFlight = null;
+        this.resolveLaunchInFlight = null;
+      }
+      resolve();
+    };
+    this.resolveLaunchInFlight = finish;
+    return finish;
+  }
+
+  private beginRestartBarrier(): () => void {
+    this.resolveRestartInFlight?.();
+    let resolve!: () => void;
+    const promise = new Promise<void>(next => { resolve = next; });
+    this.restartInFlight = promise;
+    const finish = () => {
+      if (this.restartInFlight === promise) {
+        this.restartInFlight = null;
+        this.resolveRestartInFlight = null;
+      }
+      resolve();
+    };
+    this.resolveRestartInFlight = finish;
+    return finish;
+  }
+
+  private finishLifecycleBarriers() {
+    this.resolveLaunchInFlight?.();
+    this.resolveRestartInFlight?.();
+  }
+
+  private sleepDataSampling(delayMs: number): Promise<void> {
+    this.wakeDataSamplingLoop();
+    return new Promise<void>(resolve => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          if (this.dataSamplingSleep === entry) this.dataSamplingSleep = null;
+          resolve();
+        }, delayMs),
+      };
+      this.dataSamplingSleep = entry;
+    });
+  }
+
+  private wakeDataSamplingLoop() {
+    const entry = this.dataSamplingSleep;
+    if (!entry) return;
+    this.dataSamplingSleep = null;
+    clearTimeout(entry.timer);
+    entry.resolve();
   }
 
   private shouldDeferTargetRead(): boolean {
@@ -774,6 +843,7 @@ export class DapSession extends EventEmitter {
       this.settleTargetReadDrainWaiter(waiter, true);
     }
     this.dispatchTargetReadWaiters(releasedAtMs);
+    if (!this.controlInProgress && !this.targetReadInProgress) this.wakeDataSamplingLoop();
   }
 
   private waitForTargetReadDrain(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -954,6 +1024,7 @@ export class DapSession extends EventEmitter {
       this.dataSamplingClockEpoch++;
       this.dataSamplingClockBoundaryPending = true;
     }
+    if (!running) this.rmlinkLiveWriteWindow = null;
     this.targetRunning = running;
   }
 
@@ -1822,6 +1893,7 @@ export class DapSession extends EventEmitter {
   private async dispatchRequest(msg: DebugProtocolMessage) {
     switch (msg.command) {
         case 'initialize':
+          this.initializeReceived = true;
           return this.sendResponse(msg, {
             supportsConfigurationDoneRequest: true,
             supportsConditionalBreakpoints: false,
@@ -2245,6 +2317,7 @@ export class DapSession extends EventEmitter {
   }
 
   private async handleLaunch(msg: DebugProtocolMessage) {
+    const finishLaunch = this.beginLaunchBarrier();
     try {
       const args = msg.arguments || {};
       const targetConfig = normalizeDapLaunchConfig(args);
@@ -2621,7 +2694,9 @@ export class DapSession extends EventEmitter {
         this.stopRttLogPolling(false);
       }
 
+      finishLaunch();
       this.sendEvent('initialized', {});
+      this.sendEvent('orbitSessionReady', { reason: 'launch', firmwareChanged: true });
       this.sendResponse(msg);
     } catch (err: any) {
       this.backend.configureNativeSteps(false);
@@ -2635,6 +2710,8 @@ export class DapSession extends EventEmitter {
         }
         this.sendResponse(msg, undefined, false, err.message);
       }
+    } finally {
+      finishLaunch();
     }
   }
 
@@ -2660,6 +2737,7 @@ export class DapSession extends EventEmitter {
     this.stopPolling();
     this.stopConnectionMonitor();
     this.stopDataSampling();
+    this.finishLifecycleBarriers();
     this.flashAbortController?.abort('DAP disconnect requested');
     (this.backend as any).cancelFlash?.('DAP disconnect requested');
     try {
@@ -3548,6 +3626,8 @@ export class DapSession extends EventEmitter {
 
   private async handleRestart(msg: DebugProtocolMessage) {
     this.advanceRtosBootGeneration('restart');
+    const finishRestart = this.beginRestartBarrier();
+    try {
     await this.withStepLock(async () => {
       this.beginControl();
       this.stopRttLogPolling(false);
@@ -3558,6 +3638,7 @@ export class DapSession extends EventEmitter {
       this.setTargetRunning(false);
 
       let restoreOnExit: Array<{ file: string; line: number }> = [];
+      let samplingStoppedForRestart = false;
       try {
         const savedBps: Array<{ file: string; line: number }> = [];
         for (const [key] of this.breakpoints) {
@@ -3578,6 +3659,7 @@ export class DapSession extends EventEmitter {
               output: `Restart: firmware unchanged, skipping flash (${this._elfPath})\n`,
             });
           } else if (this.openOcdTarget && this.sessionConnectConfig) {
+            if (this.dataSamplingActive) samplingStoppedForRestart = true;
             this.stopDataSampling();
             this.stopConnectionMonitor();
             this.targetConnectionEstablished = false;
@@ -3604,6 +3686,12 @@ export class DapSession extends EventEmitter {
             this.targetConnectionEstablished = true;
             this.startConnectionMonitor();
           } else {
+            if (this.dataSamplingActive && this.backend.supportsProbeSubscriptions) {
+              // RMLink flash COMMIT tears down board subscriptions; stop the local
+              // sampler cleanly so `orbitSessionReady` rebuilds it with fresh addresses.
+              samplingStoppedForRestart = true;
+              this.stopDataSampling();
+            }
             if (this._probe === 'cmsis-dap') {
               const haltResult = await this.backend.execute({ cmd: 'halt' });
               if (!haltResult.ok) {
@@ -3752,8 +3840,14 @@ export class DapSession extends EventEmitter {
           this.lastHaltReason = 'breakpoint';
           this.rttCoordinator?.resumeAfterTargetReset();
           if (this.rttLogEnabled) this.startRttLogPolling({ retryInvalidControlBlock: true });
+          finishRestart();
           this.sendResponse(msg);
           this.sendEvent('continued', { threadId: 1, allThreadsContinued: true });
+          this.sendEvent('orbitSessionReady', {
+            reason: 'restart',
+            firmwareChanged: !firmwareUnchanged,
+            samplingStopped: samplingStoppedForRestart,
+          });
           if (hitBreakpoint) {
             this.markStoppedForUi();
             this.sendEvent('stopped', { reason: 'breakpoint', threadId: 1, allThreadsStopped: true });
@@ -3768,8 +3862,14 @@ export class DapSession extends EventEmitter {
         if (this.rttLogEnabled) {
           this.startRttLogPolling({ retryInvalidControlBlock: true });
         }
+        finishRestart();
         this.sendResponse(msg);
         this.sendEvent('stopped', { reason: 'entry', threadId: 1 });
+        this.sendEvent('orbitSessionReady', {
+          reason: 'restart',
+          firmwareChanged: !firmwareUnchanged,
+          samplingStopped: samplingStoppedForRestart,
+        });
       } finally {
         try {
           if (!this.isSessionTerminating()) {
@@ -3788,6 +3888,9 @@ export class DapSession extends EventEmitter {
         }
       }
     });
+    } finally {
+      finishRestart();
+    }
   }
 
   // --- automation control bridge (plan Task 5) -----------------------------
@@ -6538,6 +6641,26 @@ export class DapSession extends EventEmitter {
       return;
     }
 
+    let waitedForLifecycle = false;
+    while (this.launchInFlight || this.restartInFlight) {
+      waitedForLifecycle = true;
+      await (this.launchInFlight || this.restartInFlight);
+      if (generation !== this.dataSamplingGeneration || this.isSessionTerminating()) {
+        this.sendResponse(msg, { ok: false, planned: [] }, false, 'Data sampling was stopped while starting');
+        return;
+      }
+    }
+    if ((waitedForLifecycle || this.initializeReceived) && (!this.targetConnectionEstablished || this.phase !== 'connected')) {
+      if (this.phase === 'idle' && this.initializeReceived && !waitedForLifecycle) {
+        // `dataSamplingStart` arrived between `initialize` and `launch`.
+        // Tell the extension host to wait for `orbitSessionReady` instead of failing permanently.
+        this.sendResponse(msg, { ok: false, deferred: true, errorCode: 'SessionNotReady', planned: [] });
+        return;
+      }
+      this.sendResponse(msg, { ok: false, errorCode: 'SessionNotConnected', planned: [] }, false, 'Debug session is not connected');
+      return;
+    }
+
     const planResult = await this.backend.execute({
       cmd: 'prepareFastDataSampling',
       expressions: entries.map(entry => entry.expression),
@@ -6620,7 +6743,20 @@ export class DapSession extends EventEmitter {
             // field's actual sample time; probe loss/deadline counters remain
             // available independently of this 5 ms display policy.
             const lastTimestamp=this.dataSamplingLastTimestamp.get(spec.expression);
-            const gap=lastTimestamp!==undefined && timestamp-lastTimestamp>5;
+            const deltaMs=lastTimestamp!==undefined ? timestamp-lastTimestamp : 0;
+            let gap=lastTimestamp!==undefined && deltaMs>5;
+            if(gap && this.rmlinkLiveWriteWindow) {
+              const now=this.nowMs();
+              if(now>this.rmlinkLiveWriteWindow.expiresAtMs) {
+                this.rmlinkLiveWriteWindow=null;
+              } else if(!this.rmlinkLiveWriteWindow.consumed.has(spec.expression)
+                && deltaMs<=this.rmlinkLiveWriteWindow.maxGapMs) {
+                // Bridge the brief board capture barrier emitted by RMLink's
+                // live `write_memory` so a Watch edit does not visually split the trace.
+                this.rmlinkLiveWriteWindow.consumed.add(spec.expression);
+                gap=false;
+              }
+            }
             pending.push({timestamp,value,display,...(gap || !this.dataSamplingSeenExpressions.has(spec.expression)?{startsNewSegment:true}:{})});
             this.dataSamplingLastTimestamp.set(spec.expression,timestamp);
             this.dataSamplingSeenExpressions.add(spec.expression);this.dataSamplingLastDisplay.set(spec.expression,display);
@@ -6664,7 +6800,7 @@ export class DapSession extends EventEmitter {
       // Do not accumulate elapsed sampling slots while the target is stopped.
       // Continuing starts from the next live target read instead of backfilling time.
       this.dataSamplingNextSampleMs = now + this.dataSamplingIntervalMs;
-      await new Promise<void>(resolve => setTimeout(resolve, 10));
+      await this.sleepDataSampling(10);
       this.scheduleDataSamplingLoop();
       return;
     }
@@ -6677,7 +6813,7 @@ export class DapSession extends EventEmitter {
         // Watch/control owns the in-flight target read. Do not burn the whole
         // sampling budget spinning on a rejected low-priority read.
         this.dataSamplingNextSampleMs = this.nowMs() + this.dataSamplingIntervalMs;
-        await new Promise<void>(resolve => setTimeout(resolve, 1));
+        await this.sleepDataSampling(1);
         break;
       }
       this.dataSamplingNextSampleMs += this.dataSamplingIntervalMs;
@@ -6829,6 +6965,8 @@ export class DapSession extends EventEmitter {
       clearImmediate(this.dataSamplingTimer);
       this.dataSamplingTimer = null;
     }
+    this.wakeDataSamplingLoop();
+    this.rmlinkLiveWriteWindow = null;
     this.probeSampler?.stop();
     this.rttCoordinator?.onXrSamplingStateChanged();
     if (this.dataSamplingSendTimer) {
@@ -6895,7 +7033,24 @@ export class DapSession extends EventEmitter {
       try {
         // Preserve timestamp order: publish samples captured before the write before acknowledging it.
         this.flushDataSampling();
+        const trackRmlinkLiveWrite = this.backend.supportsProbeSubscriptions && this.targetRunning;
+        const writeStartedAtMs = trackRmlinkLiveWrite ? this.nowMs() : 0;
+        if (trackRmlinkLiveWrite) {
+          this.rmlinkLiveWriteWindow = {
+            maxGapMs: 120,
+            expiresAtMs: writeStartedAtMs + 500,
+            consumed: new Set(),
+          };
+        }
         const result = await this.backend.execute({ cmd: 'setWatchValue', expression, value, address, typeName });
+        if (trackRmlinkLiveWrite && this.targetRunning && !this.isSessionTerminating()) {
+          const elapsedMs = Math.max(0, this.nowMs() - writeStartedAtMs);
+          this.rmlinkLiveWriteWindow = {
+            maxGapMs: Math.min(120, Math.max(40, elapsedMs + 25)),
+            expiresAtMs: this.nowMs() + 250,
+            consumed: this.rmlinkLiveWriteWindow?.consumed ?? new Set(),
+          };
+        }
         if (result.ok) {
           this.runtimeWatchCache.delete(expression);
           this.runtimeWatchCacheTime.delete(expression);
@@ -6934,6 +7089,7 @@ export class DapSession extends EventEmitter {
       this.cancelTargetReadGateWaiters();
       this.cancelActiveTargetReads('DAP session disposed');
       this.stopDataSampling();
+      this.finishLifecycleBarriers();
       this.stopRttLogPolling(false);
       this.rttCoordinator?.dispose(true);
       this.stopPolling();

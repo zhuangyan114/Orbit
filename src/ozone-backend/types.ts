@@ -70,6 +70,7 @@ export interface WatchValue {
   display: string;
   hex: string;
   address?: number;
+  pointeeAddress?: number;
   error?: string;
   errorCode?: string;
   typeName?: string;

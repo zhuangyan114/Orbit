@@ -474,4 +474,17 @@ describe('Timeline record and debug configuration isolation', () => {
     expect(state.quickPick).not.toHaveBeenCalled();
     expect(state.info).toHaveBeenCalledWith('.vscode/timeline 中没有已保存的 Timeline CSV。');
   });
+  it('persists and restores clamped variable list width across reloads', async () => {
+    await (provider as any).handleMessage({ command: 'setVariableListWidth', width: 312.4 });
+    expect(saved.get('ozoneTimelineVariableListWidth')).toBe(312);
+    await (provider as any).handleMessage({ command: 'setVariableListWidth', width: 9999 });
+    expect(saved.get('ozoneTimelineVariableListWidth')).toBe(560);
+    await provider.dispose();
+    const context = { workspaceState: { get: (key: string) => saved.get(key), update: async (key: string, value: any) => { saved.set(key, structuredClone(value)); } }, globalStorageUri: { fsPath: base }, subscriptions: [], extensionUri: '' };
+    provider = new TimelineWebviewProvider(context as any, manager);
+    (provider as any).view = { visible: true, webview: { postMessage: (msg: any) => state.messages.push(structuredClone(msg)) } };
+    state.messages = [];
+    await (provider as any).handleMessage({ command: 'init' });
+    expect(state.messages.filter(m => m.command === 'activate').at(-1)).toMatchObject({ variableListWidth: 560 });
+  });
 });

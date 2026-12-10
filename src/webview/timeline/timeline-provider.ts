@@ -21,9 +21,11 @@ import { pickTimelineColor } from './timeline-colors';
 import type { TimelineLinkClock } from '../../trace/clock-link-observations';
 import type { TimelineLinkView, TimelineLinkWindow } from '../../trace/clock-panel-link';
 import type { TimelineCursors } from './timeline-cursors';
+import { clampPreferredVariableListWidth } from './timeline-variable-width';
 
 const STATE_KEY = 'ozoneTimelineState';
 const GROUPS_STATE_KEY = 'ozoneTimelineGroups';
+const VARIABLE_LIST_WIDTH_KEY = 'ozoneTimelineVariableListWidth';
 interface TimelineGroupsState {
   version: 1;
   activeId: string;
@@ -68,10 +70,12 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   private storageSummaryAt = 0;
   private rangeMetrics = { since: Date.now(), requests: 0, maxMs: 0, points: 0 };
   private renderMetricsAt = 0;
+  private variableListWidth: number;
 
   constructor(private context: vscode.ExtensionContext, private sampleManager: DataSamplingManager,
     private canUseDapSession: (session: vscode.DebugSession) => boolean = () => true,
     private symbolPicker?: SymbolPickerPanel) {
+    this.variableListWidth = clampPreferredVariableListWidth(context.workspaceState.get<number>(VARIABLE_LIST_WIDTH_KEY));
     const saved = context.workspaceState.get<TimelineViewState>(STATE_KEY);
     const defaults = saved && validTimelineView(saved) ? structuredClone(saved) : structuredClone(DEFAULT_TIMELINE_VIEW);
     this.directory = this.cache.directory;
@@ -210,6 +214,14 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (msg.command === 'selectTab') { this.activateTab(msg.tabId); return; }
+    if (msg.command === 'setVariableListWidth') {
+      const width = clampPreferredVariableListWidth(msg.width);
+      if (width !== this.variableListWidth) {
+        this.variableListWidth = width;
+        void this.context.workspaceState.update(VARIABLE_LIST_WIDTH_KEY, width);
+      }
+      return;
+    }
     if (msg.command === 'addGroup') {
       if (this.tabs.size >= 32) throw new Error('最多同时打开 32 个标签，请先关闭历史标签');
       let index = 1;
@@ -462,7 +474,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     this.activeId = id; const tab = this.tabs.get(id)!; tab.revision++;
     if (this.isDebugTab(tab)) { this.debugGroupId = id; this.persistGroups(); }
     this.postTabs();
-    this.postMessage({ command: 'activate', tab: tab.info, ...tab.view, clockLinkNotice: tab.clockLinkNotice, debugSessions: tab.store?.meta.debugSessions ?? [],
+    this.postMessage({ command: 'activate', tab: tab.info, ...tab.view, variableListWidth: this.variableListWidth, clockLinkNotice: tab.clockLinkNotice, debugSessions: tab.store?.meta.debugSessions ?? [],
       historyBounds: tab.store?.bounds ?? null, sampleRateHz: tab.info.kind === 'live' ? tab.sampleRate?.getHz() ?? 0 : null, averageSampleRateHz: tab.store?.getAverageSampleRateHz() ?? null });
   }
   private postTabs() { this.postMessage({ command: 'tabs', tabs: [...this.tabs.values()].map(t => t.info), activeId: this.activeId }); }

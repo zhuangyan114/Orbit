@@ -32,11 +32,23 @@ import { TimelineHoverLayer } from './timeline-hover-layer';
 import { useTimelineVariableDrag } from './timeline-variable-drag';
 import { GroupTabs } from '../group-tabs';
 import { placeTimelineCursor, type TimelineCursors } from './timeline-cursors';
+import {
+  clampPreferredVariableListWidth,
+  DEFAULT_VARIABLE_LIST_WIDTH,
+  MIN_VARIABLE_LIST_WIDTH,
+  maxVariableListWidthForContainer,
+  resolveVariableListWidth,
+  VARIABLE_LIST_RESIZE_STEP,
+} from './timeline-variable-width';
 
 type DataPoint = TimelineDataPoint;
 type SampleSnapshot = TimelineSampleSnapshot;
 
-interface VSCODE_API { postMessage(message: any): void; }
+interface VSCODE_API {
+  postMessage(message: any): void;
+  getState?: () => any;
+  setState?: (state: any) => void;
+}
 declare function acquireVsCodeApi(): VSCODE_API;
 let vscode: VSCODE_API;
 try { vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : { postMessage: () => {} }; }
@@ -45,7 +57,6 @@ catch { vscode = { postMessage: () => {} }; }
 const H_DIV = 8;
 const V_DIV = 6;
 const SUB_DIV = 5;
-const VARIABLE_LIST_WIDTH = 181;
 const PLOT_LEFT_MARGIN = 12;
 const PLOT_RIGHT_MARGIN = 12;
 const PLOT_TOP_MARGIN = 8;
@@ -76,15 +87,38 @@ export function TimelineApp() {
   const [tabs, setTabs] = useState<TimelineTab[]>([]);
   const [active, setActive] = useState<any>(null);
   const [activation, setActivation] = useState(0);
+  const [variableListWidth, setVariableListWidth] = useState<number>(() =>
+    clampPreferredVariableListWidth(vscode.getState?.()?.variableListWidth)
+  );
+  const hasLocalWidthRef = useRef(false);
   useEffect(() => {
     const handler = (event: MessageEvent) => {
       const msg = event.data;
       if (msg.command === 'tabs') setTabs(msg.tabs || []);
-      if (msg.command === 'activate') { setActive(msg); setActivation(n => n + 1); }
+      if (msg.command === 'activate') {
+        if (!hasLocalWidthRef.current && typeof msg.variableListWidth === 'number') {
+          const restored = clampPreferredVariableListWidth(msg.variableListWidth);
+          setVariableListWidth(restored);
+          vscode.setState?.({ ...(vscode.getState?.() ?? {}), variableListWidth: restored });
+        }
+        setActive(msg);
+        setActivation(n => n + 1);
+      }
     };
     window.addEventListener('message', handler);
     vscode.postMessage({ command: 'init' });
     return () => window.removeEventListener('message', handler);
+  }, []);
+  const handleVariableListWidthChange = useCallback((width: number) => {
+    hasLocalWidthRef.current = true;
+    setVariableListWidth(clampPreferredVariableListWidth(width));
+  }, []);
+  const handleVariableListWidthCommit = useCallback((width: number) => {
+    const clamped = clampPreferredVariableListWidth(width);
+    hasLocalWidthRef.current = true;
+    setVariableListWidth(clamped);
+    vscode.setState?.({ ...(vscode.getState?.() ?? {}), variableListWidth: clamped });
+    vscode.postMessage({ command: 'setVariableListWidth', width: clamped });
   }, []);
   const activeInfo = tabs.find(t => t.id === active?.tab?.id) ?? active?.tab;
   return <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -103,11 +137,24 @@ export function TimelineApp() {
       <button style={iconBtnStyle} title="打开 CSV 为新标签" onClick={() => vscode.postMessage({ command: 'openCsv' })}>＋ 打开 CSV</button>
       <button style={iconBtnStyle} onClick={() => vscode.postMessage({ command: 'recoverRecord' })}>恢复记录</button>
     </GroupTabs>
-    {active && <TimelinePlot key={active.tab.id + ':' + activation} boot={active} kind={activeInfo.kind} />}
+    {active && <TimelinePlot
+      key={active.tab.id + ':' + activation}
+      boot={active}
+      kind={activeInfo.kind}
+      variableListWidth={variableListWidth}
+      onVariableListWidthChange={handleVariableListWidthChange}
+      onVariableListWidthCommit={handleVariableListWidthCommit}
+    />}
   </div>;
 }
 
-function TimelinePlot({ boot, kind }: { boot: any; kind: TimelineTab['kind'] }) {
+function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange, onVariableListWidthCommit }: {
+  boot: any;
+  kind: TimelineTab['kind'];
+  variableListWidth: number;
+  onVariableListWidthChange: (width: number) => void;
+  onVariableListWidthCommit: (width: number) => void;
+}) {
   const sendMessage = (message: any) => vscode.postMessage({ ...message, tabId: boot.tab.id, recordId: boot.tab.recordId });
   const [cursorA, setCursorA] = useState<number | null>(boot.cursorA_ms ?? null);
   const [cursorB, setCursorB] = useState<number | null>(boot.cursorB_ms ?? null);
@@ -1056,6 +1103,114 @@ function TimelinePlot({ boot, kind }: { boot: any; kind: TimelineTab['kind'] }) 
     applyTimeZoom(val);
   };
 
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [containerWidth, setContainerWidth] = useState(0);
+  const [resizing, setResizing] = useState(false);
+  const [resizeHover, setResizeHover] = useState(false);
+  const [resizeFocused, setResizeFocused] = useState(false);
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    currentWidth: number;
+    moved: boolean;
+    element: HTMLDivElement;
+  } | null>(null);
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const syncWidth = () => setContainerWidth(Math.floor(body.getBoundingClientRect().width));
+    syncWidth();
+    const ro = new ResizeObserver(entries => {
+      const width = entries[0]?.contentRect.width;
+      if (width !== undefined) setContainerWidth(Math.floor(width));
+    });
+    ro.observe(body);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!resizing) return;
+    const previousCursor = document.body.style.cursor;
+    const previousUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.body.style.cursor = previousCursor;
+      document.body.style.userSelect = previousUserSelect;
+    };
+  }, [resizing]);
+
+  const effectiveVariableListWidth = resolveVariableListWidth(variableListWidth, containerWidth);
+  const maxVariableListWidth = maxVariableListWidthForContainer(containerWidth);
+
+  const finishResize = useCallback((pointerId?: number) => {
+    const drag = resizeDragRef.current;
+    if (!drag || (pointerId !== undefined && drag.pointerId !== pointerId)) return;
+    resizeDragRef.current = null;
+    setResizing(false);
+    if (drag.element.hasPointerCapture(drag.pointerId)) {
+      drag.element.releasePointerCapture(drag.pointerId);
+    }
+    if (drag.moved) onVariableListWidthCommit(drag.currentWidth);
+  }, [onVariableListWidthCommit]);
+
+  useEffect(() => {
+    const onBlur = () => finishResize();
+    window.addEventListener('blur', onBlur);
+    return () => window.removeEventListener('blur', onBlur);
+  }, [finishResize]);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !e.isPrimary || resizeDragRef.current) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    hoverLayerRef.current?.hide();
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth: effectiveVariableListWidth,
+      currentWidth: effectiveVariableListWidth,
+      moved: false,
+      element: e.currentTarget,
+    };
+    setResizing(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || e.pointerId !== drag.pointerId) return;
+    const bodyWidth = bodyRef.current?.getBoundingClientRect().width ?? containerWidth;
+    const nextWidth = resolveVariableListWidth(drag.startWidth + (e.clientX - drag.startX), bodyWidth);
+    if (nextWidth !== drag.currentWidth) {
+      drag.currentWidth = nextWidth;
+      drag.moved = true;
+      onVariableListWidthChange(nextWidth);
+    }
+  };
+
+  const handleResizeReset = () => {
+    const bodyWidth = bodyRef.current?.getBoundingClientRect().width ?? containerWidth;
+    onVariableListWidthCommit(resolveVariableListWidth(DEFAULT_VARIABLE_LIST_WIDTH, bodyWidth));
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const bodyWidth = bodyRef.current?.getBoundingClientRect().width ?? containerWidth;
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      onVariableListWidthCommit(resolveVariableListWidth(effectiveVariableListWidth + VARIABLE_LIST_RESIZE_STEP, bodyWidth));
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      onVariableListWidthCommit(resolveVariableListWidth(effectiveVariableListWidth - VARIABLE_LIST_RESIZE_STEP, bodyWidth));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      onVariableListWidthCommit(resolveVariableListWidth(DEFAULT_VARIABLE_LIST_WIDTH, bodyWidth));
+    }
+  };
+
+  const sashActive = resizing || resizeHover || resizeFocused;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <Toolbar
@@ -1081,12 +1236,66 @@ function TimelinePlot({ boot, kind }: { boot: any; kind: TimelineTab['kind'] }) 
           </span>
         </div>
       </div>
-      <div style={{ display: 'flex', flex: 1, overflow: 'hidden' }}>
+      <div ref={bodyRef} style={{ display: 'flex', flex: 1, overflow: 'hidden', minHeight: 0 }}>
         <VariableList
+          width={effectiveVariableListWidth}
           entries={entries} allDataRef={allDataRef} onToggle={toggle} onRemove={remove}
           onSetYPerDiv={setYPerDiv} onSetYAutoScale={setYAutoScale}
           onSetColor={setColor} onReorder={reorder} removable={debugEditable}
         />
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整变量栏宽度"
+          aria-valuemin={Math.min(MIN_VARIABLE_LIST_WIDTH, maxVariableListWidth)}
+          aria-valuemax={maxVariableListWidth}
+          aria-valuenow={effectiveVariableListWidth}
+          tabIndex={0}
+          title="拖动调整变量栏宽度，双击重置"
+          onPointerDown={handleResizePointerDown}
+          onPointerMove={handleResizePointerMove}
+          onPointerUp={e => finishResize(e.pointerId)}
+          onPointerCancel={e => finishResize(e.pointerId)}
+          onLostPointerCapture={e => finishResize(e.pointerId)}
+          onDoubleClick={handleResizeReset}
+          onKeyDown={handleResizeKeyDown}
+          onPointerEnter={() => setResizeHover(true)}
+          onPointerLeave={() => setResizeHover(false)}
+          onFocus={() => setResizeFocused(true)}
+          onBlur={() => setResizeFocused(false)}
+          style={{
+            width: 1,
+            flexShrink: 0,
+            position: 'relative',
+            zIndex: 3,
+            background: sashActive
+              ? 'var(--vscode-sash-hoverBorder, var(--vscode-focusBorder, #007fd4))'
+              : 'var(--vscode-sideBar-border, #333)',
+            cursor: 'col-resize',
+            touchAction: 'none',
+            outline: 'none',
+          }}
+        >
+          <div style={{
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: -1,
+            width: 7,
+            cursor: 'col-resize',
+          }}>
+            {sashActive && (
+              <div style={{
+                position: 'absolute',
+                top: 0,
+                bottom: 0,
+                left: 0,
+                width: 3,
+                background: 'var(--vscode-sash-hoverBorder, var(--vscode-focusBorder, #007fd4))',
+              }} />
+            )}
+          </div>
+        </div>
         <div style={{ flex: 1, position: 'relative', minWidth: 0 }}>
           <canvas ref={canvasRef}
             style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none' }}
@@ -1161,7 +1370,8 @@ function Toolbar({ debugEditable, newExpr, onNewExpr, onAdd, onClear, onZoomIn, 
   );
 }
 
-function VariableList({ removable, entries, allDataRef, onToggle, onRemove, onSetYPerDiv, onSetYAutoScale, onSetColor, onReorder }: {
+function VariableList({ width, removable, entries, allDataRef, onToggle, onRemove, onSetYPerDiv, onSetYAutoScale, onSetColor, onReorder }: {
+  width: number;
   removable: boolean;
   entries: Entry[];
   allDataRef: React.MutableRefObject<Map<string, DataPoint[]>>;
@@ -1214,8 +1424,7 @@ function VariableList({ removable, entries, allDataRef, onToggle, onRemove, onSe
   if (entries.length === 0) {
     return (
       <div style={{
-        width: VARIABLE_LIST_WIDTH, boxSizing: 'border-box', flexShrink: 0, fontSize: 11, padding: 8,
-        borderRight: '1px solid var(--vscode-sideBar-border, #333)',
+        width, boxSizing: 'border-box', flexShrink: 0, fontSize: 11, padding: 8,
         color: 'var(--vscode-descriptionForeground, #888)', textAlign: 'center', paddingTop: 20,
       }}>
         暂无变量<br/>从 Watch 添加或输入变量名
@@ -1228,9 +1437,8 @@ function VariableList({ removable, entries, allDataRef, onToggle, onRemove, onSe
       onPointerMove={variableDrag.onPointerMove} onPointerUp={variableDrag.onPointerUp}
       onPointerCancel={variableDrag.onPointerCancel} onLostPointerCapture={variableDrag.onPointerCancel}
       style={{
-      width: VARIABLE_LIST_WIDTH, boxSizing: 'border-box', flexShrink: 0, fontSize: 11, overflow: 'auto',
+      width, boxSizing: 'border-box', flexShrink: 0, fontSize: 11, overflow: 'auto',
       position: 'relative', cursor: variableDrag.dragging ? 'grabbing' : undefined,
-      borderRight: '1px solid var(--vscode-sideBar-border, #333)',
     }}>
       {entries.map((e, index) => (
         <div key={e.expression} role="listitem" aria-label={e.expression} data-timeline-variable={e.expression} style={{
@@ -1251,7 +1459,7 @@ function VariableList({ removable, entries, allDataRef, onToggle, onRemove, onSe
             border: '1px solid var(--vscode-sideBar-border, #555)',
           }} onClick={() => setColorExpression(current => current === e.expression ? null : e.expression)} />
           <span style={{
-            flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+            flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
             color: e.enabled ? 'var(--vscode-sideBar-foreground, #ccc)' : 'var(--vscode-descriptionForeground, #888)',
             fontSize: 10,
           }} title={`${e.expression}（按住拖动排序）`}>{e.expression}</span>
@@ -1266,7 +1474,7 @@ function VariableList({ removable, entries, allDataRef, onToggle, onRemove, onSe
             return (
               <span style={{
                 fontSize: 11, color: e.color, fontFamily: 'monospace',
-                flexShrink: 0, maxWidth: 60, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                flexShrink: 0, maxWidth: 72, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
               }} title={raw}>{latest}</span>
             );
           })()}

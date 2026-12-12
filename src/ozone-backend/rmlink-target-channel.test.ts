@@ -132,11 +132,12 @@ describe('RMLink public-service owner',()=>{
     expect((await owner.readRtt(0,2)).data?.bytes.toString()).toBe('c');
     expect(model.calls).toEqual(['connect']);await owner.dispose();
   });
-  it('owner loss terminates access and source stepping is explicit',async()=>{
+  it('owner loss terminates access and instruction stepping returns halted state',async()=>{
     const model=new ClientModel(),owner=new RMLinkTargetChannel(model as unknown as RMLinkClient);
     await owner.connect({device:'STM32F103C8',speedKHz:4000,rmlinkDeviceId:'50787d15a924'});
-    expect((await owner.stepOut()).errorCode).toBe('UnsupportedCapability');
-    expect((await owner.stepIntoInstruction()).data?.classification).toBe('instruction');
+    expect((await owner.stepOut({functionStart:0,functionEnd:0})).errorCode).toBe('StepOutFunctionRangeInvalid');
+    const instr=await owner.stepIntoInstruction();
+    expect(instr).toMatchObject({ok:true,targetState:'Halted',data:{classification:'instruction',instructions:1,cleanupOk:true}});
     model.failed=true;expect((await owner.halt()).errorCode).toBe('NativeOwnerLost');
     expect(owner.usingNative).toBe(false);await owner.dispose();
   });
@@ -226,5 +227,437 @@ describe('RMLink public-service owner',()=>{
     await Promise.all([first,watch,halt]);
     expect(calls).toEqual(['read_memory','halt','read_memory']);
     expect(owner.usingNative).toBe(true);await owner.dispose();
+  });
+});
+
+function createThumbTargetOracle(options: {
+  pc: number;
+  lr?: number;
+  sp?: number;
+  msp?: number;
+  psp?: number;
+  fpbSlots?: number;
+  memory: Map<number, number>;
+  stepMap?: Map<number, number>;
+  runBehavior?: (activeBreakpoints: Map<number, number>) => {
+    immediateHalt?: boolean;
+    pollsBeforeHalt?: number;
+    stopPc?: number;
+    neverHalt?: boolean;
+    recoveryPc?: number;
+  };
+}) {
+  let pc = options.pc >>> 0;
+  const regs = new Map<number, number>([
+    [13, (options.sp ?? 0x20001000) >>> 0],
+    [14, (options.lr ?? 0x08000201) >>> 0],
+    [15, pc],
+    [17, (options.msp ?? 0x20001000) >>> 0],
+    [18, (options.psp ?? 0x20002000) >>> 0],
+  ]);
+  const fpbSlots = options.fpbSlots ?? 6;
+  const activeBps = new Map<number, number>();
+  const calls: Array<{ command: string; params: Record<string, unknown> }> = [];
+  let halted = true;
+  let pendingPolls = 0;
+  let plannedStopPc: number | undefined;
+  let recoveryPc: number | undefined;
+  let neverHalt = false;
+
+  const readByte = (addr: number): number => {
+    const wordAddr = (addr & ~3) >>> 0;
+    const word = options.memory.get(wordAddr) ?? 0;
+    return (word >>> ((addr & 3) * 8)) & 0xff;
+  };
+
+  const client = {
+    async init() { return { devices: [{ device_id: '50787d15a924', paired: true, connected: true }] }; },
+    async open() {},
+    async close() {},
+    async target(command: string, params: Record<string, unknown> = {}) {
+      calls.push({ command, params });
+      if (command === 'connect') return { connected: true };
+      if (command === 'read_register') {
+        const index = Number(params.index);
+        if (!halted) throw Object.assign(new Error('Core must be halted'), { httpStatus: 400, errorCode: 'InvalidRequest' });
+        return { index, value: index === 15 ? pc : (regs.get(index) ?? 0) };
+      }
+      if (command === 'read_memory') {
+        const address = Number(params.address);
+        const len = Number(params.byte_length);
+        const buf = Buffer.alloc(len);
+        for (let i = 0; i < len; i++) buf[i] = readByte((address + i) >>> 0);
+        return { address, data: buf.toString('hex') };
+      }
+      if (command === 'set_breakpoint') {
+        const address = Number(params.address);
+        if (!Number.isInteger(address) || (address & 1) !== 0) {
+          throw Object.assign(new Error('FPB requires an even address'), { httpStatus: 400, errorCode: 'InvalidRequest' });
+        }
+        let slot = -1;
+        for (let i = 0; i < fpbSlots; i++) {
+          if (!activeBps.has(i)) { slot = i; break; }
+        }
+        if (slot < 0) {
+          throw Object.assign(new Error('No free FPB comparator'), { httpStatus: 400, errorCode: 'InvalidRequest' });
+        }
+        activeBps.set(slot, address >>> 0);
+        return { id: slot, address: address >>> 0, kind: 'hardware' };
+      }
+      if (command === 'clear_breakpoint') {
+        const id = Number(params.id);
+        if (!activeBps.has(id)) {
+          throw Object.assign(new Error('Unknown breakpoint'), { httpStatus: 400, errorCode: 'InvalidRequest' });
+        }
+        activeBps.delete(id);
+        return { cleared: id };
+      }
+      if (command === 'step') {
+        // Real Cortex-M FPB keeps halting on an enabled comparator at PC.
+        const blockedByBp = [...activeBps.values()].includes((pc & ~1) >>> 0);
+        if (!blockedByBp) {
+          pc = (options.stepMap?.get(pc) ?? (pc + 2)) >>> 0;
+          regs.set(15, pc);
+        }
+        halted = true;
+        return { command: 'step', dhcsr: 0x30003, state: 'Halted' };
+      }
+      if (command === 'run') {
+        const behavior = options.runBehavior?.(new Map(activeBps)) ?? {};
+        neverHalt = Boolean(behavior.neverHalt);
+        recoveryPc = behavior.recoveryPc;
+        plannedStopPc = behavior.stopPc;
+        if (behavior.immediateHalt) {
+          if (plannedStopPc !== undefined) { pc = plannedStopPc >>> 0; regs.set(15, pc); }
+          halted = true;
+          return { command: 'run', dhcsr: 0x30003, state: 'Halted' };
+        }
+        halted = false;
+        pendingPolls = behavior.pollsBeforeHalt ?? 1;
+        return { command: 'run', dhcsr: 0x10001, state: 'Running' };
+      }
+      if (command === 'state') {
+        if (!halted && !neverHalt) {
+          if (pendingPolls > 0) pendingPolls--;
+          if (pendingPolls === 0) {
+            halted = true;
+            if (plannedStopPc !== undefined) { pc = plannedStopPc >>> 0; regs.set(15, pc); }
+          }
+        }
+        return { dhcsr: halted ? 0x30003 : 0x10001, state: halted ? 'Halted' : 'Running' };
+      }
+      if (command === 'halt') {
+        halted = true;
+        if (recoveryPc !== undefined) { pc = recoveryPc >>> 0; regs.set(15, pc); }
+        return { command: 'halt', dhcsr: 0x30003, state: 'Halted' };
+      }
+      return {};
+    },
+  };
+
+  return {
+    client: client as unknown as RMLinkClient,
+    calls,
+    activeBps,
+    getPc: () => pc,
+    setPc: (next: number) => { pc = next >>> 0; regs.set(15, pc); },
+  };
+}
+
+describe('RMLink source stepping (stepOver, stepInto, stepOut)', () => {
+  it('stepOverSourceLine steps non-call instructions then sets a temporary breakpoint over BL and BLX Rm', async () => {
+    // 0x08000100: MOVS R0, #1 (0x2001, 16-bit)
+    // 0x08000102: BL callee   (hw1=0xF000, hw2=0xF810 -> 32-bit, return addr = 0x08000106)
+    // 0x08000106: BLX R3      (0x4798, 16-bit, return addr = 0x08000108)
+    // 0x08000108: next line
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF000 << 16) | 0x2001],
+      [0x08000104, (0x4798 << 16) | 0xF810],
+      [0x08000108, 0x46C046C0],
+    ]);
+    let runCount = 0;
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      stepMap: new Map([[0x08000100, 0x08000102]]),
+      runBehavior: (bps) => {
+        runCount++;
+        const target = [...bps.values()][0];
+        if (runCount === 1) {
+          expect(target).toBe(0x08000106);
+          return { pollsBeforeHalt: 2, stopPc: 0x08000106 };
+        }
+        expect(target).toBe(0x08000108);
+        // Simulate RMLink target.py returning Halted immediately when hit fast.
+        return { immediateHalt: true, stopPc: 0x08000108 };
+      },
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    const resumed = vi.fn();
+
+    const result = await owner.stepOverSourceLine({
+      lineStart: 0x08000100,
+      lineEnd: 0x08000108,
+      timeoutMs: 2000,
+      maxInstructionSteps: 16,
+    }, resumed);
+
+    expect(result).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: {
+        pcBefore: 0x08000100,
+        pcAfter: 0x08000108,
+        classification: 'callReturnBreakpoint',
+        instructions: 3,
+        temporaryBreakpointCount: 2,
+        cleanupOk: true,
+        stopReason: 'TemporaryBreakpoint',
+      },
+    });
+    expect(resumed).toHaveBeenCalledTimes(1);
+    expect(oracle.activeBps.size).toBe(0);
+    await owner.dispose();
+  });
+
+  it('stepOverSourceLine preserves user breakpoints at PC and keeps logical IDs stable across physical slot remapping', async () => {
+    // 0x08000100: BL callee (hw1=0xF000, hw2=0xF810), return addr = 0x08000104
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF810 << 16) | 0xF000],
+      [0x08000104, 0x46C046C0],
+    ]);
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      runBehavior: (bps) => {
+        // User BP at 0x08000100 must be disabled while running; temp BP at 0x08000104 must be installed.
+        expect([...bps.values()]).not.toContain(0x08000100);
+        expect([...bps.values()]).toContain(0x08000104);
+        return { immediateHalt: true, stopPc: 0x08000104 };
+      },
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+
+    // Occupy slot 0, then slot 1 at PC=0x08000100, then free slot 0 so user BP is on logical/physical slot 1.
+    const bp0 = await owner.setBreakpoint(0x08000300);
+    const bpAtPc = await owner.setBreakpoint(0x08000100);
+    expect(bp0.data?.id).toBe(0);
+    expect(bpAtPc.data?.id).toBe(1);
+    await owner.clearBreakpoint(0);
+    expect(oracle.activeBps.get(1)).toBe(0x08000100);
+
+    const step = await owner.stepOverSourceLine({
+      lineStart: 0x08000100,
+      lineEnd: 0x08000104,
+      timeoutMs: 2000,
+    });
+    expect(step).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: { pcBefore: 0x08000100, pcAfter: 0x08000104, cleanupOk: true, temporaryBreakpointCount: 1 },
+    });
+    // Restored user BP was re-allocated into slot 0 (lowest free slot in target.py),
+    // while logical ID 1 must still clear it cleanly.
+    expect([...oracle.activeBps.values()]).toEqual([0x08000100]);
+    expect((await owner.clearBreakpoint(1)).ok).toBe(true);
+    expect(oracle.activeBps.size).toBe(0);
+    await owner.dispose();
+  });
+
+  it('stepOverSourceLine shares an existing user breakpoint at the return address without clearing it', async () => {
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF810 << 16) | 0xF000],
+      [0x08000104, 0x46C046C0],
+    ]);
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      runBehavior: () => ({ immediateHalt: true, stopPc: 0x08000104 }),
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    const existing = await owner.setBreakpoint(0x08000104);
+    expect(existing.ok).toBe(true);
+
+    const step = await owner.stepOverSourceLine({ lineStart: 0x08000100, lineEnd: 0x08000104 });
+    expect(step).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: { pcAfter: 0x08000104, temporaryBreakpointCount: 0, cleanupOk: true, stopReason: 'TemporaryBreakpoint' },
+    });
+    expect([...oracle.activeBps.values()]).toEqual([0x08000104]);
+    await owner.dispose();
+  });
+
+  it('stepOverSourceLine stops at a callee user breakpoint and cleans up its temporary breakpoint', async () => {
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF810 << 16) | 0xF000],
+      [0x08000104, 0x46C046C0],
+    ]);
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      runBehavior: () => ({ pollsBeforeHalt: 1, stopPc: 0x08000500 }),
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    await owner.setBreakpoint(0x08000500);
+
+    const step = await owner.stepOverSourceLine({ lineStart: 0x08000100, lineEnd: 0x08000108 });
+    expect(step).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: { pcBefore: 0x08000100, pcAfter: 0x08000500, stopReason: 'Breakpoint', cleanupOk: true },
+    });
+    expect([...oracle.activeBps.values()]).toEqual([0x08000500]);
+    await owner.dispose();
+  });
+
+  it('stepOverSourceLine performs RecoveryHalt and cleans up breakpoints on StepTimeout', async () => {
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF810 << 16) | 0xF000],
+      [0x08000104, 0x46C046C0],
+    ]);
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      runBehavior: () => ({ neverHalt: true, recoveryPc: 0x08000900 }),
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    await owner.setBreakpoint(0x08000100);
+
+    const step = await owner.stepOverSourceLine({ lineStart: 0x08000100, lineEnd: 0x08000104, timeoutMs: 20 });
+    expect(step).toMatchObject({
+      ok: false,
+      errorCode: 'StepTimeout',
+      targetState: 'Halted',
+      data: {
+        pcBefore: 0x08000100,
+        pcAfter: 0x08000900,
+        stopReason: 'RecoveryHalt',
+        classification: 'recoveredHalt',
+        cleanupOk: true,
+      },
+    });
+    // Temporary breakpoint at 0x08000104 cleared, user breakpoint at 0x08000100 restored.
+    expect([...oracle.activeBps.values()]).toEqual([0x08000100]);
+    expect(owner.usingNative).toBe(true);
+    await owner.dispose();
+  });
+
+  it('stepOverSourceLine maps FPB exhaustion to BreakpointResourceExhausted and keeps owner alive', async () => {
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF810 << 16) | 0xF000],
+    ]);
+    const oracle = createThumbTargetOracle({ pc: 0x08000100, fpbSlots: 1, memory });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    await owner.setBreakpoint(0x08000400);
+
+    const step = await owner.stepOverSourceLine({ lineStart: 0x08000100, lineEnd: 0x08000104 });
+    expect(step).toMatchObject({ ok: false, errorCode: 'BreakpointResourceExhausted' });
+    expect(owner.usingNative).toBe(true);
+    expect([...oracle.activeBps.values()]).toEqual([0x08000400]);
+    await owner.dispose();
+  });
+
+  it('stepIntoSourceLine enters a call instruction while preserving user breakpoints at PC', async () => {
+    // 0x08000100: MOVS R0, #1 (16-bit)
+    // 0x08000102: BL callee   (32-bit, jumps to 0x08000500)
+    const memory = new Map<number, number>([
+      [0x08000100, (0xF000 << 16) | 0x2001],
+      [0x08000104, 0x46C0F810],
+    ]);
+    const oracle = createThumbTargetOracle({
+      pc: 0x08000100,
+      memory,
+      stepMap: new Map([
+        [0x08000100, 0x08000102],
+        [0x08000102, 0x08000500],
+      ]),
+    });
+    const owner = new RMLinkTargetChannel(oracle.client);
+    await owner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    await owner.setBreakpoint(0x08000100);
+
+    const step = await owner.stepIntoSourceLine({ lineStart: 0x08000100, lineEnd: 0x08000106 });
+    expect(step).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: {
+        pcBefore: 0x08000100,
+        pcAfter: 0x08000500,
+        classification: 'call',
+        instructions: 2,
+        cleanupOk: true,
+        phase: 'sourceLine',
+      },
+    });
+    expect([...oracle.activeBps.values()]).toEqual([0x08000100]);
+    await owner.dispose();
+  });
+
+  it('stepOut runs to Thumb LR and supports Cortex-M EXC_RETURN stack unwinding', async () => {
+    const memory = new Map<number, number>([
+      [0x08000200, 0x46C046C0],
+      [0x08000300, 0x46C046C0],
+      // Stacked PC at PSP + 24 = 0x20002018 -> 0x08000301 (Thumb bit set)
+      [0x20002018, 0x08000301],
+    ]);
+    const normalOracle = createThumbTargetOracle({
+      pc: 0x08000510,
+      lr: 0x08000201,
+      memory,
+      runBehavior: (bps) => {
+        expect([...bps.values()]).toEqual([0x08000200]);
+        return { immediateHalt: true, stopPc: 0x08000200 };
+      },
+    });
+    const normalOwner = new RMLinkTargetChannel(normalOracle.client);
+    await normalOwner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    const normalOut = await normalOwner.stepOut({ functionStart: 0x08000500, functionEnd: 0x08000540 });
+    expect(normalOut).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: {
+        pcBefore: 0x08000510,
+        pcAfter: 0x08000200,
+        returnAddress: 0x08000200,
+        classification: 'returnBreakpoint',
+        cleanupOk: true,
+      },
+    });
+    expect(normalOracle.activeBps.size).toBe(0);
+    await normalOwner.dispose();
+
+    const excOracle = createThumbTargetOracle({
+      pc: 0x08000610,
+      lr: 0xFFFFFFFD, // Thread mode, PSP, basic frame
+      psp: 0x20002000,
+      memory,
+      runBehavior: (bps) => {
+        expect([...bps.values()]).toEqual([0x08000300]);
+        return { immediateHalt: true, stopPc: 0x08000300 };
+      },
+    });
+    const excOwner = new RMLinkTargetChannel(excOracle.client);
+    await excOwner.connect({ device: 'STM32F407VE', speedKHz: 4000, rmlinkDeviceId: '50787d15a924' });
+    const excOut = await excOwner.stepOut({ functionStart: 0x08000600, functionEnd: 0x08000640 });
+    expect(excOut).toMatchObject({
+      ok: true,
+      targetState: 'Halted',
+      data: {
+        pcBefore: 0x08000610,
+        pcAfter: 0x08000300,
+        returnAddress: 0x08000300,
+        classification: 'exceptionReturnBreakpoint',
+        cleanupOk: true,
+      },
+    });
+    expect(excOracle.activeBps.size).toBe(0);
+    await excOwner.dispose();
   });
 });

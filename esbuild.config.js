@@ -34,6 +34,7 @@ const webviewConfig = {
 
 /** @type {esbuild.BuildOptions} */
 const timelineConfig = {
+  plugins: [require('./scripts/fft-worker-plugin')],
   define: browserDefines,
   entryPoints: [path.resolve('src/webview/timeline/main.tsx')],
   bundle: true,

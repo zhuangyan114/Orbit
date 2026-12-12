@@ -36,6 +36,7 @@ describe('Timeline FFT', () => {
   it('does not double Nyquist amplitude', () => {
     const result = spectrum({ tones: [{ hz: 1024, amplitude: 1, phase: Math.PI / 2 }] });
     expect(result.amplitudes[512]).toBeCloseTo(1);
+    expect(result.peaks[0].hz).toBe(1024);
   });
   it('rejects short, gapped, reversed, nonfinite and irregular windows', () => {
     for (const change of [0, -2, 10, NaN]) {

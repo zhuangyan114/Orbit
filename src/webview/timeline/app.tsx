@@ -11,6 +11,7 @@ import { buildTimelineTraceCommands, firstPointAtOrAfter } from './timeline-trac
 import {
   clampTimelineViewportEnd,
   quantizeTimelineResolution,
+  shouldApplyRangeBounds,
   TimelineRangeController,
   type TimelineHistoryBounds,
 } from './timeline-range';
@@ -26,6 +27,8 @@ import { calculateBufferedRange } from './timeline-range';
 import { clampTimelineTimePerDiv, MAX_TIMELINE_TIME_PER_DIV_MS, parseTimelineTimePerDiv, TIMELINE_TIME_PRESETS_MS } from './timeline-time-scale';
 import { TIMELINE_SAMPLE_RATE_STALE_MS } from './timeline-sample-rate';
 import { TimelineColorPicker } from './timeline-color-picker';
+import { TimelineSpectrum, SpectrumControls, DEFAULT_FFT_OPTIONS } from './timeline-spectrum';
+import { drawTimelineGrid, PLOT_MARGIN, H_DIV, V_DIV } from './timeline-grid';
 import { stripHanCharacters } from '../../utils/watch-expression-validation';
 import { readTimelineTheme } from './timeline-theme';
 import { TimelineHoverLayer } from './timeline-hover-layer';
@@ -54,14 +57,10 @@ let vscode: VSCODE_API;
 try { vscode = typeof acquireVsCodeApi !== 'undefined' ? acquireVsCodeApi() : { postMessage: () => {} }; }
 catch { vscode = { postMessage: () => {} }; }
 
-const H_DIV = 8;
-const V_DIV = 6;
-const SUB_DIV = 5;
-const PLOT_LEFT_MARGIN = 12;
-const PLOT_RIGHT_MARGIN = 12;
-const PLOT_TOP_MARGIN = 8;
+const { left: PLOT_LEFT_MARGIN, right: PLOT_RIGHT_MARGIN, top: PLOT_TOP_MARGIN } = PLOT_MARGIN;
 const EXPORT_ROW_PADDING = 3;
 const RANGE_REFRESH_MS = 16;
+const postFft = (message: unknown) => vscode.postMessage(message);
 
 const createResponsivenessMetrics = () => ({
   frames: 0, over25ms: 0, over50ms: 0, over100ms: 0, maxFrameGapMs: 0,
@@ -84,6 +83,7 @@ function autoCalcPerDiv(pts: DataPoint[], firstTimestamp = Number.NEGATIVE_INFIN
 }
 
 export function TimelineApp() {
+  const [fft, setFft] = useState<{ tabId: string; expression: string } | null>(null);
   const [tabs, setTabs] = useState<TimelineTab[]>([]);
   const [active, setActive] = useState<any>(null);
   const [activation, setActivation] = useState(0);
@@ -141,6 +141,9 @@ export function TimelineApp() {
       key={active.tab.id + ':' + activation}
       boot={active}
       kind={activeInfo.kind}
+      sampling={!!activeInfo.samplingEnabled}
+      fftExpression={fft?.tabId === active.tab.id ? fft?.expression : undefined}
+      selectFft={expression => setFft(expression ? { tabId: active.tab.id, expression } : null)}
       variableListWidth={variableListWidth}
       onVariableListWidthChange={handleVariableListWidthChange}
       onVariableListWidthCommit={handleVariableListWidthCommit}
@@ -148,9 +151,12 @@ export function TimelineApp() {
   </div>;
 }
 
-function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange, onVariableListWidthCommit }: {
+function TimelinePlot({ boot, kind, sampling, fftExpression, selectFft, variableListWidth, onVariableListWidthChange, onVariableListWidthCommit }: {
   boot: any;
   kind: TimelineTab['kind'];
+  sampling: boolean;
+  fftExpression?: string;
+  selectFft: (expression?: string) => void;
   variableListWidth: number;
   onVariableListWidthChange: (width: number) => void;
   onVariableListWidthCommit: (width: number) => void;
@@ -175,6 +181,11 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
   const sampleRateDisplayedAt = useRef(0);
   const debugEditable = kind === 'live' || kind === 'template';
   const [entries, setEntries] = useState<Entry[]>((boot.entries || []).map(createTimelineEntry));
+  const fftEntry = fftExpression && entries.find(e => e.expression === fftExpression);
+  const [fftOptions, setFftOptions] = useState(DEFAULT_FFT_OPTIONS);
+  useEffect(() => {
+    if (fftExpression && !fftEntry) selectFft();
+  }, [fftExpression, fftEntry, selectFft]);
   const allDataRef = useRef<Map<string, DataPoint[]>>(new Map());
   const [timePerDiv, setTimePerDiv] = useState<number>(clampTimelineTimePerDiv(boot.timePerDiv ?? 100));
   const timePerDivRef = useRef(timePerDiv);
@@ -466,7 +477,9 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
               msg.resolutionKey,
             )) return false;
             setRangeError(msg.error ?? '');
-            if (msg.historyBounds !== undefined) updateHistoryBounds(msg.historyBounds);
+            if (msg.historyBounds !== undefined && shouldApplyRangeBounds(historyBoundsRef.current, msg.historyBounds)) {
+              updateHistoryBounds(msg.historyBounds);
+            }
             return !msg.error;
           });
           break;
@@ -563,7 +576,7 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const margin = { top: PLOT_TOP_MARGIN, right: PLOT_RIGHT_MARGIN, bottom: 28, left: PLOT_LEFT_MARGIN };
+    const margin = PLOT_MARGIN;
     const plotW = W - margin.left - margin.right;
     const plotH = H - margin.top - margin.bottom;
     if (plotW < 20 || plotH < 20) return;
@@ -581,56 +594,7 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
 
     // -- grid background --
     const theme = themeRef.current ?? readTimelineTheme();
-    ctx.fillStyle = theme.background;
-    ctx.fillRect(margin.left, margin.top, plotW, plotH);
-
-    const centerX = margin.left + divW * (H_DIV / 2);
-    const centerY = margin.top + divH * (V_DIV / 2);
-
-    const drawSubLines = (start: number, len: number, step: number, isHorizontal: boolean) => {
-      for (let i = 1; i < step; i++) {
-        const offset = len / step * i;
-        ctx.strokeStyle = theme.grid;
-        ctx.globalAlpha = theme.highContrast ? 0.4 : 0.12;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        if (isHorizontal) {
-          const y = start + offset;
-          ctx.moveTo(margin.left, y); ctx.lineTo(margin.left + plotW, y);
-        } else {
-          const x = start + offset;
-          ctx.moveTo(x, margin.top); ctx.lineTo(x, margin.top + plotH);
-        }
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-    };
-
-    // sub-grid lines
-    for (let i = 0; i < H_DIV; i++) drawSubLines(margin.left + divW * i, divW, SUB_DIV, false);
-    for (let i = 0; i < V_DIV; i++) drawSubLines(margin.top + divH * i, divH, SUB_DIV, true);
-
-    // division grid lines (more visible)
-    ctx.strokeStyle = theme.grid;
-    ctx.globalAlpha = theme.highContrast ? 1 : 0.6;
-    ctx.lineWidth = 0.5;
-    for (let i = 0; i <= H_DIV; i++) {
-      const x = margin.left + divW * i;
-      if (x === centerX) continue;
-      ctx.beginPath(); ctx.moveTo(x, margin.top); ctx.lineTo(x, margin.top + plotH); ctx.stroke();
-    }
-    for (let i = 0; i <= V_DIV; i++) {
-      const y = margin.top + divH * i;
-      if (y === centerY) continue;
-      ctx.beginPath(); ctx.moveTo(margin.left, y); ctx.lineTo(margin.left + plotW, y); ctx.stroke();
-    }
-
-    // center axes (thicker, brighter)
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = theme.label;
-    ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(margin.left, centerY); ctx.lineTo(margin.left + plotW, centerY); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(centerX, margin.top); ctx.lineTo(centerX, margin.top + plotH); ctx.stroke();
+    const { centerY } = drawTimelineGrid(ctx, plotW, plotH, theme);
 
     // -- X-axis labels (centered on horizontal axis, shifted down) --
     ctx.fillStyle = theme.label;
@@ -1220,14 +1184,15 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
         timePerDiv={timePerDiv} autoFollow={autoFollow} onToggleFollow={onToggleFollow}
         onSetTimePerDiv={onSetTimePerDiv}
       />
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: `${EXPORT_ROW_PADDING}px 0`, fontSize: 11 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: fftEntry ? 'wrap' : 'nowrap', gap: 8, padding: `${EXPORT_ROW_PADDING}px 0`, fontSize: 11 }}>
         <div style={{ display: 'flex', alignItems: 'center', flexShrink: 0, gap: 4, paddingLeft: 8, whiteSpace: 'nowrap' }}>
           <button style={iconBtnStyle} onClick={() => { saveState(); sendMessage({ command: 'saveCsv', scope: 'all' }); }}>保存全部 CSV</button>
           <button style={iconBtnStyle} disabled={cursorA === null || cursorB === null} onClick={() => { saveState(); sendMessage({ command: 'saveCsv', scope: 'selection' }); }}>保存 A/B 区间</button>
           <button style={iconBtnStyle} disabled={cursorA === null && cursorB === null}
             onClick={() => sendMessage({ command: 'clockLinkToTrace', cursors: cursorRef.current })}>定位到 RTOS Trace</button>
         </div>
-        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', alignSelf: 'end', flex: 1, gap: 8, paddingRight: PLOT_RIGHT_MARGIN, minWidth: 0, position: 'relative', top: PLOT_TOP_MARGIN + EXPORT_ROW_PADDING - 3, zIndex: 1 }}>
+        {fftEntry && <SpectrumControls entry={fftEntry} options={fftOptions} setOptions={setFftOptions} close={() => selectFft()} />}
+        <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', alignSelf: 'end', flex: fftEntry && !clockLinkNotice && !rangeError ? '0 0 75px' : 1, gap: 8, paddingRight: PLOT_RIGHT_MARGIN, minWidth: fftEntry ? 75 : 0, position: 'relative', top: PLOT_TOP_MARGIN + EXPORT_ROW_PADDING - 3, zIndex: 1 }}>
           {clockLinkNotice && <span role="status" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={clockLinkNotice}>{clockLinkNotice}</span>}
           {rangeError && <span role="alert" style={{ color: 'var(--vscode-errorForeground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={rangeError}>{rangeError}</span>}
           <span title={kind === 'history' ? '平均采样率' : '实时采样率'} aria-label={kind === 'history' ? '平均采样率' : '实时采样率'} style={{ display: 'inline-flex', flexShrink: 0, gap: '0.4ch', color: 'var(--vscode-descriptionForeground, #aaa)', fontFamily: 'monospace', fontSize: 12, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
@@ -1238,6 +1203,7 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
       </div>
       <div ref={bodyRef} style={{ display: 'flex', flex: 1, overflow: 'hidden', minHeight: 0 }}>
         <VariableList
+          fftExpression={fftExpression} onFft={kind !== 'history' ? selectFft : undefined}
           width={effectiveVariableListWidth}
           entries={entries} allDataRef={allDataRef} onToggle={toggle} onRemove={remove}
           onSetYPerDiv={setYPerDiv} onSetYAutoScale={setYAutoScale}
@@ -1307,6 +1273,9 @@ function TimelinePlot({ boot, kind, variableListWidth, onVariableListWidthChange
           />
           <div ref={hoverHostRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
         </div>
+        {fftEntry && <TimelineSpectrum key={fftEntry.expression} expression={fftEntry.expression} color={fftEntry.color}
+          tabId={boot.tab.id} recordId={boot.tab.recordId} sampling={sampling && kind === 'live'}
+          follow={autoFollow} post={postFft} options={fftOptions} theme={themeRef.current} />}
       </div>
     </div>
   );
@@ -1370,7 +1339,9 @@ function Toolbar({ debugEditable, newExpr, onNewExpr, onAdd, onClear, onZoomIn, 
   );
 }
 
-function VariableList({ width, removable, entries, allDataRef, onToggle, onRemove, onSetYPerDiv, onSetYAutoScale, onSetColor, onReorder }: {
+function VariableList({ width, removable, entries, allDataRef, onToggle, onRemove, onSetYPerDiv, onSetYAutoScale, onSetColor, onReorder, fftExpression, onFft }: {
+  fftExpression?: string;
+  onFft?: (expression?: string) => void;
   width: number;
   removable: boolean;
   entries: Entry[];
@@ -1387,6 +1358,23 @@ function VariableList({ width, removable, entries, allDataRef, onToggle, onRemov
   const colorPickerRef = useRef<HTMLDivElement>(null);
   const colorButtonRef = useRef<HTMLButtonElement>(null);
   const variableDrag = useTimelineVariableDrag(entries, onReorder);
+  const [menu, setMenu] = useState<{ x: number; y: number; expression: string } | null>(null);
+  const menuRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!menu) return;
+    menuRef.current?.focus();
+    const close = () => setMenu(null);
+    const outside = (event: PointerEvent) => { if (!menuRef.current?.contains(event.target as Node)) close(); };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') close(); };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape);
+    window.addEventListener('blur', close);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+      window.removeEventListener('blur', close);
+    };
+  }, [menu]);
   useEffect(() => {
     if (colorExpression === null) return;
     const dismissOutside = (event: MouseEvent) => {
@@ -1441,7 +1429,13 @@ function VariableList({ width, removable, entries, allDataRef, onToggle, onRemov
       position: 'relative', cursor: variableDrag.dragging ? 'grabbing' : undefined,
     }}>
       {entries.map((e, index) => (
-        <div key={e.expression} role="listitem" aria-label={e.expression} data-timeline-variable={e.expression} style={{
+        <div key={e.expression} role="listitem" aria-label={e.expression} data-timeline-variable={e.expression}
+          onContextMenu={onFft ? event => {
+            event.preventDefault();
+            setColorExpression(null);
+            setMenu({ expression: e.expression, x: Math.min(event.clientX, window.innerWidth - 134),
+              y: Math.min(event.clientY, window.innerHeight - 40) });
+          } : undefined} style={{
           display: 'flex', alignItems: 'center', gap: 3, padding: '3px 4px',
           borderBottom: '1px solid var(--vscode-sideBar-border, #333)',
           flexWrap: 'wrap', position: 'relative', ...variableDrag.rowStyle(index),
@@ -1515,6 +1509,13 @@ function VariableList({ width, removable, entries, allDataRef, onToggle, onRemov
           </div>}
         </div>
       ))}
+      {menu && onFft && <button ref={menuRef} type="button" role="menuitem"
+        onClick={() => { onFft(menu.expression === fftExpression ? undefined : menu.expression); setMenu(null); }}
+        style={{ ...iconBtnStyle, position: 'fixed', left: menu.x, top: menu.y, zIndex: 30, width: 126, padding: 8,
+          textAlign: 'left', fontSize: 12, background: 'var(--vscode-menu-background, #292929)', color: 'var(--vscode-menu-foreground, #ddd)',
+          boxShadow: '0 3px 12px #0006', border: '1px solid var(--vscode-menu-border, #555)' }}>
+        {menu.expression === fftExpression ? '关闭 FFT' : 'FFT 频谱分析'}
+      </button>}
     </div>
   );
 }

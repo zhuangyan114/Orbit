@@ -5,6 +5,7 @@ import * as os from 'os';
 import { TimelineRecordStore } from '../../timeline/timeline-store';
 import { createTimelineEntry } from './timeline-entry-state';
 import { DEFAULT_TIMELINE_VIEW } from '../../timeline/timeline-model';
+import { dummySamples } from './timeline-fft-dummy';
 
 const state = vi.hoisted(() => ({ session: undefined as any, start: undefined as any, terminate: undefined as any, openPath: '', messages: [] as any[], folders: [] as any[], warning: vi.fn(), info: vi.fn(), saveDialog: vi.fn(), quickPick: vi.fn() }));
 vi.mock('vscode', () => ({
@@ -42,6 +43,48 @@ async function imported() {
 function debugStart() { void (provider as any).handleMessage({ command: 'setSamplingEnabled', tabId: 'timeline1', enabled: true }); state.session = { id: 'new', name: '新调试', type: 'orbit' }; state.start(state.session); return (provider as any).tabs.get('timeline1'); }
 
 describe('Timeline record and debug configuration isolation', () => {
+  it('feeds only the selected live raw channel before decimation without changing sampling', async () => {
+    const tab = debugStart();
+    const host = provider as any;
+    const request = { command: 'startFft', tabId: tab.info.id, recordId: tab.info.recordId,
+      token: 8, expression: 'live_motor', size: 512 };
+    tab.queryResolutionKey = 1000;
+    const feed = (index: number, count: number) => manager.samples([{ expression: 'live_motor', color: '#123456',
+      currentValue: '0', data: dummySamples({ tones: [{ hz: 50, amplitude: 1 }] }, index, count) }]);
+    const results = () => state.messages.filter(m => m.command === 'fftUpdate');
+    const calls = manager.setSamplingExpressions.mock.calls.length;
+    await host.handleMessage({ ...request, size: 513 });
+    await host.handleMessage({ ...request, recordId: 'outdated' });
+    await host.handleMessage({ ...request, expression: 'absent' });
+    feed(0, 512);
+    expect(results()).toHaveLength(0);
+    await host.handleMessage(request);
+    await host.handleMessage({ ...request, command: 'stopFft', token: 7 });
+    feed(512, 512);
+    expect(results()[0].frame.times).toHaveLength(512);
+    expect(state.messages.filter(m => m.command === 'samples').at(-1).snapshots[0].data.length).toBeLessThan(10);
+    expect(manager.setSamplingExpressions).toHaveBeenCalledTimes(calls);
+    expect(tab.store.acceptedRows).toBe(1024);
+    manager.samples([{ expression: 'live_motor', color: '#123456', currentValue: '',
+      data: [{ timestamp: 499.9, value: NaN, display: '' }] }]);
+    expect(results().at(-1)).toMatchObject({ count: 0, reason: '采样值无效' });
+    state.terminate(state.session);
+    expect(results().at(-1)).toMatchObject({ count: 0, token: 8 });
+    state.session = { id: 'next', type: 'orbit', name: 'next' };
+    state.start(state.session);
+    feed(1024, 32);
+    expect(results().at(-1)).toMatchObject({ count: 32, token: 8 });
+    await host.handleMessage({ ...request, command: 'stopFft' });
+    const previous = results().length;
+    feed(1056, 512);
+    expect(results()).toHaveLength(previous);
+    await host.handleMessage(request);
+    await imported();
+    expect(host.fft).toBeUndefined();
+    await host.handleMessage(request);
+    expect(host.fft).toBeUndefined();
+  });
+
   it('starts with sampling unchecked and gates recording immediately when the group is toggled', async () => {
     state.session = { id: 'disabled', name: '调试', type: 'orbit' }; state.start(state.session);
     const tab = (provider as any).tabs.get('timeline1');

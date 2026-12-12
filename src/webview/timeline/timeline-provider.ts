@@ -17,6 +17,8 @@ import { loadActiveSymbolCatalog } from '../../debug-providers/symbol-catalog-lo
 import type { SymbolCatalog } from '../../symbols/symbol-catalog';
 import type { SymbolPickerPanel } from '../../debug-providers/symbol-picker-panel';
 import { prepareTimelineLiveSamples } from './timeline-live';
+import { FFT_SIZES } from './timeline-fft';
+import { TimelineFftStream } from './timeline-fft-stream';
 import { pickTimelineColor } from './timeline-colors';
 import type { TimelineLinkClock } from '../../trace/clock-link-observations';
 import type { TimelineLinkView, TimelineLinkWindow } from '../../trace/clock-panel-link';
@@ -71,6 +73,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   private rangeMetrics = { since: Date.now(), requests: 0, maxMs: 0, points: 0 };
   private renderMetricsAt = 0;
   private variableListWidth: number;
+  private fft?: TimelineFftStream;
 
   constructor(private context: vscode.ExtensionContext, private sampleManager: DataSamplingManager,
     private canUseDapSession: (session: vscode.DebugSession) => boolean = () => true,
@@ -173,6 +176,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     if (session) this.sessionStarts.set(session, startedAt);
     for (const tab of this.debugTabs()) {
       if (tab.session !== session || (!tab.store && !tab.pendingSession)) {
+        this.resetFft(tab, '采样会话已切换');
         tab.session = session;
         tab.clockWindowOpen = false;
         tab.pendingSession = { name: session?.name || '本地采样', startedAtUtc: startedAt };
@@ -187,6 +191,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   private finishLive(session: vscode.DebugSession) {
     for (const tab of this.debugTabs()) {
       if (tab.session !== session) continue;
+      this.resetFft(tab, '调试会话已结束');
       tab.session = undefined;
       tab.clockWindowOpen = false;
       tab.info.running = false;
@@ -201,11 +206,24 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     webviewView.webview.options = { enableScripts: true, localResourceRoots: [this.context.extensionUri] };
     webviewView.webview.html = this.getHtml(webviewView.webview);
     webviewView.webview.onDidReceiveMessage(msg => {
-      if (!msg || typeof msg !== 'object') return;
+      if (this.view !== webviewView || !msg || typeof msg !== 'object') return;
       void this.handleMessage(msg).catch(error => { void vscode.window.showErrorMessage('Timeline：' + (error instanceof Error ? error.message : String(error))); });
     });
-    webviewView.onDidChangeVisibility(() => { if (webviewView.visible) this.activateTab(this.activeId); else { const tab = this.tabs.get(this.activeId); if (tab) tab.revision++; } });
-    webviewView.onDidDispose(() => { if (this.view === webviewView) this.view = null; });
+    webviewView.onDidChangeVisibility(() => {
+      if (this.view !== webviewView) return;
+      this.fft = undefined;
+      if (webviewView.visible) this.activateTab(this.activeId);
+      else { const tab = this.tabs.get(this.activeId); if (tab) tab.revision++; }
+    });
+    webviewView.onDidDispose(() => {
+      if (this.view === webviewView) { this.fft = undefined; this.view = null; }
+    });
+  }
+  private resetFft(tab: RecordTab, reason: string) {
+    const request = this.fft?.request;
+    if (!request || request.tabId !== tab.info.id) return;
+    this.fft = new TimelineFftStream(request);
+    this.postMessage({ ...request, command: 'fftUpdate', count: 0, reason });
   }
   private async handleMessage(msg: any) {
     if (this.disposed) return;
@@ -255,6 +273,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
       const sampled = this.tabs.get(msg.tabId);
       if (!sampled || !this.isDebugTab(sampled) || typeof msg.enabled !== 'boolean') return;
       sampled.info.samplingEnabled = msg.enabled;
+      if (!msg.enabled && this.fft?.request.tabId === sampled.info.id) this.fft = undefined;
       sampled.segmentExpressions = new Set(sampled.view.entries.map(entry => entry.expression));
       sampled.sampleRate = new TimelineSampleRate();
       this.syncSampling(); this.persistGroups();
@@ -290,6 +309,18 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
       return;
     }
     if (tab.info.id !== this.activeId) return;
+    if (msg.command === 'stopFft') {
+      if (this.fft?.request.token === msg.token) this.fft = undefined;
+      return;
+    }
+    if (msg.command === 'startFft') {
+      if (!this.view?.visible || tab.info.kind !== 'live' || !tab.info.samplingEnabled ||
+          !Number.isSafeInteger(msg.token) || !FFT_SIZES.includes(msg.size) ||
+          !tab.view.entries.some(entry => entry.expression === msg.expression)) return;
+      this.fft = new TimelineFftStream({ tabId: tab.info.id, recordId: tab.info.recordId,
+        expression: msg.expression, size: msg.size, token: msg.token });
+      return;
+    }
     if (msg.command === 'openSymbolPicker') {
       await this.openSymbolPicker(tab);
       return;
@@ -443,6 +474,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   }
   private changeExpressions(tab: RecordTab, additions: string[], removals: string[] = []) {
     const removed = new Set(removals);
+    if (this.fft?.request.tabId === tab.info.id && removed.has(this.fft.request.expression)) this.fft = undefined;
     const entries = tab.view.entries.filter(entry => !removed.has(entry.expression));
     for (const input of additions) {
       const expression = stripHanCharacters(input).trim();
@@ -469,6 +501,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     this.publishEntries(tab);
   }
   private activateTab(id: string) {
+    this.fft = undefined;
     if (!this.tabs.has(id)) id = this.debugGroupId;
     const old = this.tabs.get(this.activeId); if (old) old.revision++;
     this.activeId = id; const tab = this.tabs.get(id)!; tab.revision++;
@@ -544,6 +577,11 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
       if (!tab.info.samplingEnabled) continue;
       const expressions = new Set(tab.view.entries.map(entry => entry.expression));
       const selected = snapshots.filter(snapshot => expressions.has(snapshot.expression));
+      // The store filters invalid rows. Do not bridge a missing point in an FFT window.
+      const fftRequest = this.fft?.request;
+      const invalidFftBatch = fftRequest?.tabId === tab.info.id && selected.some(snapshot =>
+        snapshot.expression === fftRequest.expression && snapshot.data.some(p => !Number.isFinite(p.timestamp) || !Number.isFinite(p.value)));
+      if (invalidFftBatch) this.resetFft(tab, '采样值无效');
       const first = Math.min(...selected.flatMap(snapshot => {
         const point = snapshot.data.find(point => Number.isFinite(point.timestamp) && Number.isFinite(point.value));
         return point ? [point.timestamp] : [];
@@ -601,6 +639,8 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
         log.dap(`[timeline] storage summary recordId=${tab.info.recordId} accepted=${metrics.acceptedRows} written=${metrics.writtenRows} checkpoint=${metrics.checkpointRows} queuedBytes=${metrics.globalQueuedBytes}`);
       }
       if (this.view?.visible && this.activeId === tab.info.id) {
+        const fft = invalidFftBatch ? undefined : this.fft?.accept(accepted, now);
+        if (fft) this.postMessage(fft);
         this.postMessage({ command: 'samples', tabId: tab.info.id, recordId: tab.info.recordId, sentAtMs: Date.now(), historyBounds: store.bounds,
           debugSessions: markerAdded ? store.meta.debugSessions : undefined,
           generation: tab.queryGeneration, resolutionKey: tab.queryResolutionKey,
@@ -693,6 +733,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   }
   private postMessage(msg: any) { if (!this.disposed) void this.view?.webview.postMessage(msg); }
   async dispose() {
+    this.fft = undefined;
     this.disposed = true; this.lifetimeAbort.abort(); this.sampleManager.setOnSamples(null);
     await Promise.allSettled([...this.jobs]);
     await Promise.allSettled([...this.finalizers, ...[...this.tabs.values()].map(t => t.store?.dispose())]);
@@ -709,7 +750,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-eval' ${webview.cspSource}; script-src-elem ${webview.cspSource};">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; worker-src blob:; style-src 'unsafe-inline'; script-src 'unsafe-eval' ${webview.cspSource}; script-src-elem ${webview.cspSource};">
   <style>
     :root {
       --bg: var(--vscode-sideBar-background, #1e1e1e);

@@ -6,11 +6,20 @@ import {
   intersectTimelineRange,
   parseTimelineRangeLoadRequest,
   quantizeTimelineResolution,
+  shouldApplyRangeBounds,
   sliceTimelineRange,
   TimelineRangeController,
 } from './timeline-range';
 
 const point = (timestamp: number) => ({ timestamp, value: timestamp, display: String(timestamp) });
+
+it('does not evict a newer live batch when an older range reply flushes in the same frame', () => {
+  const current = { start: 0, end: 120 };
+  expect(shouldApplyRangeBounds(current, { start: 0, end: 100 })).toBe(false);
+  expect(shouldApplyRangeBounds(current, null)).toBe(false);
+  expect(shouldApplyRangeBounds(current, { start: 0, end: 140 })).toBe(true);
+  expect(shouldApplyRangeBounds(null, current)).toBe(true);
+});
 
 describe('calculateBufferedRange', () => {
   it('prefetches two visible widths on both sides', () => {

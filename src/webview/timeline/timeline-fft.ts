@@ -49,11 +49,15 @@ function findPeaks(bins: Float64Array, spacing: number) {
   const candidates: SpectrumPeak[] = [];
   for (let i = 1; i < bins.length; i++) {
     const left = bins[i - 1], center = bins[i], right = bins[i + 1] ?? 0;
-    if (center <= threshold || center <= left || center < right) continue;
+    const nyquist = i === bins.length - 1;
+    // The periodic Hann window spreads a Nyquist tone equally into the
+    // adjacent doubled bin. Resolve that pair at the physical endpoint.
+    if (i === bins.length - 2 && Math.abs(center - right) <= center * 1e-10) continue;
+    if (center <= threshold || (nyquist ? center < left * (1 - 1e-10) : center <= left) || center < right) continue;
     // Require local prominence outside the main lobe. Avoid interpolating endpoints.
     const flank = Math.max(bins[i - 2] ?? 0, bins[i + 2] ?? 0);
     if (center - flank < threshold / 2) continue;
-    const offset = i === bins.length - 1 ? 0 : 0.5 * (left - right) / (left - 2 * center + right);
+    const offset = nyquist ? 0 : 0.5 * (left - right) / (left - 2 * center + right);
     candidates.push({ hz: (i + offset) * spacing, amplitude: center - 0.25 * (left - right) * offset });
   }
   const peaks: SpectrumPeak[] = [];

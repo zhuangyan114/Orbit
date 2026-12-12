@@ -5,6 +5,12 @@ export interface TimelineRange {
 
 export type TimelineHistoryBounds = TimelineRange;
 
+// A queued range reply may flush after newer live samples in the same frame.
+// Shrinking the retained tail here would discard all but one point of that batch.
+export function shouldApplyRangeBounds(current: TimelineHistoryBounds | null, reply: TimelineHistoryBounds | null) {
+  return !current || (reply !== null && reply.end >= current.end);
+}
+
 export interface TimelineRangeRequest extends TimelineRange {
   requestId: number;
 }

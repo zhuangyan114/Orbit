@@ -634,6 +634,7 @@
     "mcp": "node Releases/mcp/orbit-mcp-server.js",
     "lint": "eslint src --ext ts,tsx",
     "typecheck": "tsc --noEmit",
+    "demo:fft": "node scripts/timeline-fft-demo.js",
     "test": "vitest run",
     "test:automation-clients": "vitest run clients/node/test/client.test.ts && python -m unittest clients/python/test_orbit_client.py",
     "test:automation-contract": "node scripts/automation-api/verify-contract.js",

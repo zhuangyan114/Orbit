@@ -18,7 +18,7 @@ import type { SymbolCatalog } from '../../symbols/symbol-catalog';
 import type { SymbolPickerPanel } from '../../debug-providers/symbol-picker-panel';
 import { prepareTimelineLiveSamples } from './timeline-live';
 import { FFT_SIZES } from './timeline-fft';
-import { TimelineFftStream } from './timeline-fft-stream';
+import { fftRangeUpdate, TimelineFftStream, type FftRangeRequest, type FftRequest, type FftUpdate } from './timeline-fft-stream';
 import { pickTimelineColor } from './timeline-colors';
 import type { TimelineLinkClock } from '../../trace/clock-link-observations';
 import type { TimelineLinkView, TimelineLinkWindow } from '../../trace/clock-panel-link';
@@ -74,6 +74,8 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   private renderMetricsAt = 0;
   private variableListWidth: number;
   private fft?: TimelineFftStream;
+  private fftRange?: FftRangeRequest;
+  private fftRangeJob?: Promise<void>;
 
   constructor(private context: vscode.ExtensionContext, private sampleManager: DataSamplingManager,
     private canUseDapSession: (session: vscode.DebugSession) => boolean = () => true,
@@ -212,11 +214,15 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     webviewView.onDidChangeVisibility(() => {
       if (this.view !== webviewView) return;
       this.fft = undefined;
+      this.fftRange = undefined;
       if (webviewView.visible) this.activateTab(this.activeId);
       else { const tab = this.tabs.get(this.activeId); if (tab) tab.revision++; }
     });
     webviewView.onDidDispose(() => {
-      if (this.view === webviewView) { this.fft = undefined; this.view = null; }
+      if (this.view === webviewView) {
+        this.fft = this.fftRange = undefined;
+        this.view = null;
+      }
     });
   }
   private resetFft(tab: RecordTab, reason: string) {
@@ -311,14 +317,25 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     if (tab.info.id !== this.activeId) return;
     if (msg.command === 'stopFft') {
       if (this.fft?.request.token === msg.token) this.fft = undefined;
+      if (this.fftRange?.token === msg.token) this.fftRange = undefined;
       return;
     }
-    if (msg.command === 'startFft') {
-      if (!this.view?.visible || tab.info.kind !== 'live' || !tab.info.samplingEnabled ||
+    if (msg.command === 'startFft' || msg.command === 'analyzeFftRange') {
+      if (!this.view?.visible || tab.info.kind !== 'live' ||
           !Number.isSafeInteger(msg.token) || !FFT_SIZES.includes(msg.size) ||
           !tab.view.entries.some(entry => entry.expression === msg.expression)) return;
-      this.fft = new TimelineFftStream({ tabId: tab.info.id, recordId: tab.info.recordId,
-        expression: msg.expression, size: msg.size, token: msg.token });
+      const request: FftRequest = { tabId: tab.info.id, recordId: tab.info.recordId,
+        expression: msg.expression, size: msg.size, token: msg.token };
+      if (msg.command === 'startFft' && tab.info.samplingEnabled) {
+        this.fftRange = undefined;
+        this.fft = new TimelineFftStream(request);
+      } else if (msg.command === 'analyzeFftRange' && Number.isFinite(msg.range?.start) &&
+          Number.isFinite(msg.range?.end) && msg.range.start <= msg.range.end) {
+        this.fft = undefined;
+        this.fftRange = { ...request, command: 'analyzeFftRange', range: { start: msg.range.start, end: msg.range.end } };
+        this.fftRangeJob ??= this.trackJob(Promise.resolve().then(() => this.readFftRanges()));
+        await this.fftRangeJob;
+      }
       return;
     }
     if (msg.command === 'openSymbolPicker') {
@@ -502,6 +519,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   }
   private activateTab(id: string) {
     this.fft = undefined;
+    this.fftRange = undefined;
     if (!this.tabs.has(id)) id = this.debugGroupId;
     const old = this.tabs.get(this.activeId); if (old) old.revision++;
     this.activeId = id; const tab = this.tabs.get(id)!; tab.revision++;
@@ -649,6 +667,36 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
     }
   }
   private isCurrent(tab: RecordTab, revision: number) { return !this.disposed && this.view?.visible === true && this.activeId === tab.info.id && this.tabs.get(tab.info.id) === tab && tab.revision === revision; }
+  private async readFftRanges() {
+    // Coalesce while a disk read is active, retaining only the newest A/B request.
+    try {
+      while (this.fftRange) {
+        const request = this.fftRange;
+        const tab = this.tabs.get(request.tabId);
+        const store = tab?.store;
+        const revision = tab?.revision;
+        const current = () => this.fftRange === request && !!tab && this.isCurrent(tab, revision!) &&
+          tab.store === store && tab.info.recordId === request.recordId &&
+          tab.view.entries.some(entry => entry.expression === request.expression);
+        try {
+          if (!current()) continue;
+          const range = intersectTimelineRange(request.range, store?.bounds ?? null);
+          const samples = range && store
+            ? await store.query(range.start, range.end, 1, true, current, request.expression)
+            : [];
+          if (current()) this.postMessage(fftRangeUpdate(request, samples.find(s => s.expression === request.expression)?.data ?? []));
+        } catch (error) {
+          const update: FftUpdate = { ...request, command: 'fftUpdate', count: 0,
+            reason: error instanceof Error ? error.message : String(error) };
+          if (current()) this.postMessage(update);
+        } finally {
+          if (this.fftRange === request) this.fftRange = undefined;
+        }
+      }
+    } finally {
+      this.fftRangeJob = undefined;
+    }
+  }
   private async sendRange(tab: RecordTab, message: unknown) {
     const request = parseTimelineRangeLoadRequest(message);
     if (!request || !tab.store) return;
@@ -734,6 +782,7 @@ export class TimelineWebviewProvider implements vscode.WebviewViewProvider {
   private postMessage(msg: any) { if (!this.disposed) void this.view?.webview.postMessage(msg); }
   async dispose() {
     this.fft = undefined;
+    this.fftRange = undefined;
     this.disposed = true; this.lifetimeAbort.abort(); this.sampleManager.setOnSamples(null);
     await Promise.allSettled([...this.jobs]);
     await Promise.allSettled([...this.finalizers, ...[...this.tabs.values()].map(t => t.store?.dispose())]);

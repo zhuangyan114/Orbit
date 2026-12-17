@@ -38,13 +38,56 @@ describe('Timeline FFT', () => {
     expect(result.amplitudes[512]).toBeCloseTo(1);
     expect(result.peaks[0].hz).toBe(1024);
   });
-  it('rejects short, gapped, reversed, nonfinite and irregular windows', () => {
-    for (const change of [0, -2, 10, NaN]) {
+  it('rejects short, gapped, reversed, duplicate and nonfinite windows', () => {
+    for (const change of [0, -2, NaN]) {
       const data = frame({ tones: [] });
       data.times[34] = data.times[33] + change;
       expect(typeof analyzeSpectrum(data)).toBe('string');
     }
-    expect(typeof analyzeSpectrum(frame({ tones: [], jitter: 0.4 }))).toBe('string');
+    const gap = frame({ tones: [] });
+    gap.times = gap.times.map((t, i) => i < 512 ? t : t + 100);
+    expect(analyzeSpectrum(gap)).toBe('采样间隔不连续');
     expect(typeof analyzeSpectrum(frame({ tones: [] }, 100))).toBe('string');
+  });
+
+  it('resamples jittered timestamps and reports reduced confidence without hiding the spectrum', () => {
+    const input = frame({ tones: [{ hz: 50, amplitude: 1 }], jitter: 0.4 });
+    const result = analyzeSpectrum(input);
+    if (typeof result === 'string') throw new Error(result);
+    expect(result.irregular).toBe(true);
+    expect(result.sampleRate).toBeCloseTo(1000 * 1023 / (input.times[1023] - input.times[0]));
+    expect(Math.abs(result.peaks[0].hz - 50)).toBeLessThan(0.5);
+    expect(spectrum({ tones: [], jitter: 0.05 }).irregular).toBe(false);
+  });
+
+  it('distinguishes a brief delay from a gap dominating a short A/B selection', () => {
+    const input = frame({ rate: 4000, tones: [] }, 16);
+    const delayed = (ms: number) => analyzeSpectrum({
+      ...input, minimumSize: 512, times: input.times.map((t, i) => i < 8 ? t : t + ms),
+    });
+    expect(delayed(0.75)).toMatchObject({ irregular: true, sampleCount: 16 });
+    expect(delayed(5)).toBe('采样间隔不连续');
+  });
+
+  it('uses the real rate and normalizes amplitude for a 140 ms cursor selection', () => {
+    const data = frame({ rate: 1000, tones: [{ hz: 50, amplitude: 1 }] }, 140);
+    const result = analyzeSpectrum({ ...data, minimumSize: 1024 });
+    if (typeof result === 'string') throw new Error(result);
+    expect(result.sampleCount).toBe(140);
+    expect(result.sampleRate).toBeCloseTo(1000);
+    expect(result.spacing).toBeCloseTo(1000 / 1024);
+    expect(result.peaks).toHaveLength(1);
+    expect(result.peaks[0].hz).toBeCloseTo(50, 1);
+    expect(result.peaks[0].amplitude).toBeCloseTo(1, 2);
+  });
+
+  it('uses every selected point when the A/B range is larger than the chosen FFT size', () => {
+    const data = frame({ rate: 1000, tones: [{ hz: 100, amplitude: 1 }] }, 1559);
+    const result = analyzeSpectrum({ ...data, minimumSize: 512 });
+    if (typeof result === 'string') throw new Error(result);
+    expect(result.sampleCount).toBe(1559);
+    expect(result.end).toBe(data.times.at(-1));
+    expect(result.spacing).toBeCloseTo(1000 / 2048);
+    expect(result.peaks[0].hz).toBeCloseTo(100, 1);
   });
 });

@@ -1191,7 +1191,8 @@ function TimelinePlot({ boot, kind, sampling, fftExpression, selectFft, variable
           <button style={iconBtnStyle} disabled={cursorA === null && cursorB === null}
             onClick={() => sendMessage({ command: 'clockLinkToTrace', cursors: cursorRef.current })}>定位到 RTOS Trace</button>
         </div>
-        {fftEntry && <SpectrumControls entry={fftEntry} options={fftOptions} setOptions={setFftOptions} close={() => selectFft()} />}
+        {fftEntry && <SpectrumControls entry={fftEntry} options={fftOptions} setOptions={setFftOptions}
+          frozen={!autoFollow} close={() => selectFft()} />}
         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', alignSelf: 'end', flex: fftEntry && !clockLinkNotice && !rangeError ? '0 0 75px' : 1, gap: 8, paddingRight: PLOT_RIGHT_MARGIN, minWidth: fftEntry ? 75 : 0, position: 'relative', top: PLOT_TOP_MARGIN + EXPORT_ROW_PADDING - 3, zIndex: 1 }}>
           {clockLinkNotice && <span role="status" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={clockLinkNotice}>{clockLinkNotice}</span>}
           {rangeError && <span role="alert" style={{ color: 'var(--vscode-errorForeground)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={rangeError}>{rangeError}</span>}
@@ -1275,7 +1276,9 @@ function TimelinePlot({ boot, kind, sampling, fftExpression, selectFft, variable
         </div>
         {fftEntry && <TimelineSpectrum key={fftEntry.expression} expression={fftEntry.expression} color={fftEntry.color}
           tabId={boot.tab.id} recordId={boot.tab.recordId} sampling={sampling && kind === 'live'}
-          follow={autoFollow} post={postFft} options={fftOptions} theme={themeRef.current} />}
+          follow={autoFollow} range={!autoFollow && cursorA !== null && cursorB !== null
+            ? { start: Math.min(cursorA, cursorB), end: Math.max(cursorA, cursorB) } : undefined}
+          post={postFft} options={fftOptions} theme={themeRef.current} />}
       </div>
     </div>
   );

@@ -6,6 +6,7 @@ import { TimelineRecordStore } from '../../timeline/timeline-store';
 import { createTimelineEntry } from './timeline-entry-state';
 import { DEFAULT_TIMELINE_VIEW } from '../../timeline/timeline-model';
 import { dummySamples } from './timeline-fft-dummy';
+import { analyzeSpectrum } from './timeline-fft';
 
 const state = vi.hoisted(() => ({ session: undefined as any, start: undefined as any, terminate: undefined as any, openPath: '', messages: [] as any[], folders: [] as any[], warning: vi.fn(), info: vi.fn(), saveDialog: vi.fn(), quickPick: vi.fn() }));
 vi.mock('vscode', () => ({
@@ -43,6 +44,64 @@ async function imported() {
 function debugStart() { void (provider as any).handleMessage({ command: 'setSamplingEnabled', tabId: 'timeline1', enabled: true }); state.session = { id: 'new', name: '新调试', type: 'orbit' }; state.start(state.session); return (provider as any).tabs.get('timeline1'); }
 
 describe('Timeline record and debug configuration isolation', () => {
+  it('uses only the selected expression and raw points inside A/B after sampling stops', async () => {
+    const tab = debugStart();
+    const host = provider as any;
+    provider.addExpressions(['unselected']);
+    const tone = (hz: number) => ({ rate: 1000, tones: [{ hz, amplitude: 1 }] });
+    const data = [...dummySamples(tone(50), 0, 200), ...dummySamples(tone(150), 200, 900)];
+    manager.samples([
+      { expression: 'live_motor', color: '#123456', currentValue: '', data },
+      { expression: 'unselected', color: '#112233', currentValue: '', data: dummySamples(tone(30), 0, 1100) },
+    ]);
+    state.terminate(state.session);
+    await host.handleMessage({ command: 'setSamplingEnabled', tabId: tab.info.id, enabled: false });
+    const request = { command: 'analyzeFftRange', tabId: tab.info.id, recordId: tab.info.recordId,
+      expression: 'live_motor', size: 1024 };
+    const results = () => state.messages.filter(m => m.command === 'fftUpdate');
+    for (const [token, start, end, hz] of [[1, 30, 169, 50], [2, 300, 439, 150]]) {
+      await host.handleMessage({ ...request, token, range: { start, end } });
+      const update = results().at(-1);
+      expect(update).toMatchObject({ token, count: 140, expression: 'live_motor' });
+      expect(update.frame.times).toEqual(Array.from({ length: 140 }, (_, index) => start + index));
+      const spectrum = analyzeSpectrum(update.frame);
+      if (typeof spectrum === 'string') throw new Error(spectrum);
+      expect(spectrum.peaks[0].hz).toBeCloseTo(hz, 1);
+    }
+    await host.handleMessage({ ...request, token: 3, range: { start: 300, end: 302 } });
+    expect(results().at(-1)).toMatchObject({ token: 3, count: 3, reason: expect.stringContaining('采样点') });
+    await tab.store.end();
+    await host.handleMessage({ ...request, token: 4, range: { start: 30, end: 169 } });
+    expect(results().at(-1)).toMatchObject({ token: 4, count: 140, frame: { times: results()[0].frame.times } });
+  });
+
+  it('only publishes the latest A/B request when an older disk query completes', async () => {
+    const tab = debugStart();
+    const host = provider as any;
+    manager.samples([{ expression: 'live_motor', color: '#123456', currentValue: '0',
+      data: dummySamples({ rate: 1000, tones: [{ hz: 50, amplitude: 1 }] }, 0, 512) }]);
+    const query = tab.store.query.bind(tab.store) as TimelineRecordStore['query'];
+    let markStarted!: () => void, resumeFirst!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const paused = new Promise<void>(resolve => { resumeFirst = resolve; });
+    const spy = vi.spyOn(tab.store as TimelineRecordStore, 'query').mockImplementationOnce(async (...args) => {
+      markStarted();
+      await paused;
+      return query(...args);
+    });
+    const request = { command: 'analyzeFftRange', tabId: tab.info.id, recordId: tab.info.recordId,
+      expression: 'live_motor', size: 1024 };
+    const first = host.handleMessage({ ...request, token: 1, range: { start: 0, end: 200 } });
+    await started;
+    const second = host.handleMessage({ ...request, token: 2, range: { start: 30, end: 169 } });
+    const third = host.handleMessage({ ...request, token: 3, range: { start: 50, end: 189 } });
+    expect(spy).toHaveBeenCalledTimes(1);
+    resumeFirst();
+    await Promise.all([first, second, third]);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(state.messages.filter(m => m.command === 'fftUpdate')).toMatchObject([{ token: 3, count: 140 }]);
+  });
+
   it('feeds only the selected live raw channel before decimation without changing sampling', async () => {
     const tab = debugStart();
     const host = provider as any;

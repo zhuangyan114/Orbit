@@ -1,4 +1,5 @@
-import { FFT_SIZES, type FftFrame } from './timeline-fft';
+import { FFT_SIZES, isFftGap, MIN_FFT_RANGE_SAMPLES, type FftFrame } from './timeline-fft';
+import type { TimelineRange } from './timeline-range';
 import { startsTimelineSegment, type TimelineDataPoint, type TimelineSampleSnapshot } from './timeline-sample-buffer';
 
 export interface FftRequest {
@@ -14,6 +15,25 @@ export interface FftUpdate extends FftRequest {
   count: number;
   reason?: string;
   frame?: FftFrame;
+}
+
+export interface FftRangeRequest extends FftRequest {
+  command: 'analyzeFftRange';
+  range: TimelineRange;
+}
+
+export type FftCommand = (FftRequest & { command: 'startFft' | 'stopFft' }) | FftRangeRequest;
+
+export function fftRangeUpdate(request: FftRangeRequest, points: readonly TimelineDataPoint[]): FftUpdate {
+  const { range: _range, ...fields } = request;
+  const update: FftUpdate = { ...fields, command: 'fftUpdate', count: points.length };
+  if (points.length < MIN_FFT_RANGE_SAMPLES) {
+    return { ...update, reason: `A/B 区间只有 ${points.length} 个采样点，至少需要 ${MIN_FFT_RANGE_SAMPLES} 个` };
+  }
+  if (points.some((point, i) => i > 0 && startsTimelineSegment(point, points[i - 1]))) {
+    return { ...update, reason: 'A/B 区间跨越采样断段，请缩小区间' };
+  }
+  return { ...update, frame: { times: points.map(p => p.timestamp), values: points.map(p => p.value), minimumSize: request.size } };
 }
 
 /** One bounded raw window per visible panel, independent of display resolution. */
@@ -48,7 +68,7 @@ export class TimelineFftStream {
         if (last) {
           const dt = point.timestamp - last.timestamp;
           if (startsTimelineSegment(point, last) || dt <= 0) this.reset('采样段已切换');
-          else if (this.period > 0 && dt > 2.5 * this.period) this.reset('采样中断');
+          else if (this.period > 0 && isFftGap(dt, this.period)) this.reset('采样中断');
           else this.period = this.period ? this.period * 0.95 + dt * 0.05 : dt;
         }
         this.points[this.head] = point;

@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[1] / "artifacts" / "timeline-fft"
 def exercise(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.add_init_script("""
+        window.addEventListener('message', event => {
+          if (event.data?.command !== 'fftUpdate' || !event.data.frame) return;
+          if (window.interruptFft) event.stopImmediatePropagation();
+          else window.lastFftFrame = event.data;
+        });
+    """)
     page.goto((ROOT / "index.html").as_uri())
     page.wait_for_load_state("networkidle")
     page.set_default_timeout(5000)
@@ -74,16 +81,59 @@ def exercise(page):
     interval = frozen.inner_text()
     page.wait_for_timeout(350)
     assert frozen.inner_text() == interval
+    frozen_image = frequency.evaluate("canvas => canvas.toDataURL()")
+    # Simulate the host invalidating the sampling window while the display is frozen.
+    page.evaluate("""() => {
+      window.interruptFft = true;
+      window.postMessage({ ...window.lastFftFrame, frame: undefined, count: 0, reason: '调试会话已结束' }, '*');
+    }""")
+    page.wait_for_timeout(250)
+    expect(frozen).to_have_text(interval, timeout=1000)
+    expect(peaks).to_contain_text("300 Hz")
+    assert frequency.evaluate("canvas => canvas.toDataURL()") == frozen_image
     time.click(button="right", position={"x": 50, "y": 60})
     expect(follow).to_be_checked()
     expect(frozen).not_to_be_visible()
+    expect(page.get_by_role("status")).to_have_text("调试会话已结束")
+    page.evaluate("window.interruptFft = false")
     page.get_by_label("FFT 点数").select_option("512")
     expect(page.get_by_text("Δf 4 Hz", exact=False)).to_be_visible()
+
+    follow.uncheck()
+    time.click(position={"x": 110, "y": 120})
+    time.click(position={"x": 465, "y": 120})
+    selection = page.get_by_text("A/B ·", exact=False)
+    expect(selection).to_be_visible()
+    previous = selection.inner_text()
+    count = int(previous.split(" · ")[-1].split()[0])
+    assert 8 <= count < 512
+    expect(page.get_by_text("分辨率 ≈", exact=False)).to_be_visible()
+    expect(page.get_by_label("最短 A/B 间隔（ms）")).to_have_count(0)
+    page.mouse.move(5, 5)
+    page.screenshot(path=ROOT / "preview-ab.png")
+    box = time.bounding_box()
+    page.mouse.move(box["x"] + 465, box["y"] + 120)
+    page.mouse.down()
+    page.mouse.move(box["x"] + 65, box["y"] + 120, steps=10)
+    page.mouse.up()
+    expect(selection).not_to_have_text(previous)
+    expect(selection).to_be_visible()
+    shorter_count = int(selection.inner_text().split(" · ")[-1].split()[0])
+    assert 8 <= shorter_count < count
+    time.click(button="middle", position={"x": 110, "y": 120})
+    expect(selection).to_have_count(0)
+    expect(frozen).to_contain_text(" s")
+    follow.check()
+    expect(frozen).to_have_count(0)
+
     choose("signal_noise")
     expect(peaks).to_contain_text("123.")
     expect(peaks.locator("span")).to_have_count(1)
+    follow.uncheck()
     choose("signal_dc")
     expect(peaks).to_contain_text("未检测到明显峰值")
+    expect(frozen).to_contain_text(" s")
+    follow.check()
     choose("signal_mix")
     expect(peaks).to_contain_text("300 Hz")
     page.set_viewport_size({"width": 815, "height": 365})
@@ -105,7 +155,7 @@ def exercise(page):
     page.wait_for_timeout(150)
     assert not page.workers
     assert not errors, errors
-    print("PASS: grid, FFT, peaks, tracking, selection, resize and worker disposal")
+    print("PASS: grid, FFT, peaks, tracking, A/B analysis, resize and worker disposal")
 
 
 if __name__ == "__main__":

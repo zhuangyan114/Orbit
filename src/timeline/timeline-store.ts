@@ -424,15 +424,20 @@ export class TimelineRecordStore {
     });
     cacheBlock(key, rows); return rows;
   }
-  async query(start: number, end: number, buckets: number, raw = false, isCurrentQuery: () => boolean = () => true): Promise<DataSampleSnapshot[]> {
+  async query(start: number, end: number, buckets: number, raw = false, isCurrentQuery: () => boolean = () => true, rawExpression?: string): Promise<DataSampleSnapshot[]> {
     if (![start, end, buckets].every(Number.isFinite) || end < start || buckets < 1) return [];
     if (!isCurrentQuery()) throw new Error('Timeline 查询已取消');
     const groups = new Map<number, TimelineRow[]>();
+    const channelIds = raw && rawExpression !== undefined
+      ? new Set(this.channels.filter(channel => channel.expression === rawExpression).map(channel => channel.id))
+      : undefined;
+    if (channelIds?.size === 0) return [];
     const envelopes = new Map<number, Map<string, { first: TimelineRow; last: TimelineRow; min: TimelineRow; max: TimelineRow }>>();
     let rawCount = 0;
     const accept = (rows: readonly TimelineRow[]) => {
       for (const row of rows) if (row.timestamp >= start && row.timestamp <= end) {
         if (raw) {
+          if (channelIds && !channelIds.has(row.channelId)) continue;
           if (++rawCount > 250000) throw new Error('游标原始数据查询超过 250000 点，请缩小区间');
           const points = groups.get(row.channelId) ?? []; points.push(row); groups.set(row.channelId, points);
         } else {
@@ -447,7 +452,7 @@ export class TimelineRecordStore {
       }
     };
     const firstHot = this.hot[this.hotStart];
-    if (firstHot && start >= firstHot.timestamp && !raw) {
+    if (firstHot && start >= firstHot.timestamp && (!raw || channelIds)) {
       let lo = this.hotStart, hi = this.hot.length;
       while (lo < hi) { const mid = Math.floor((lo + hi) / 2); if (this.hot[mid].timestamp < start) lo = mid + 1; else hi = mid; }
       let after = lo; while (after < this.hot.length && this.hot[after].timestamp <= end) after++;
@@ -479,7 +484,10 @@ export class TimelineRecordStore {
       };
       await visitLevel(level, 0, Infinity);
       // Failed persistence leaves the still available tail viewable, never advertises a complete archive.
-      if (this.error) accept(this.hot.slice(this.hotStart));
+      if (this.error) {
+        const tail = this.hot.slice(this.hotStart);
+        accept(channelIds ? tail.filter(row => (row.sequence ?? 0) > this.writtenRows) : tail);
+      }
     }
     if (!isCurrentQuery()) throw new Error('Timeline 查询已取消');
     if (!raw) for (const [channelId, channel] of envelopes) {

@@ -1,4 +1,4 @@
-import { TimelineFftStream } from '../src/webview/timeline/timeline-fft-stream';
+import { fftRangeUpdate, TimelineFftStream } from '../src/webview/timeline/timeline-fft-stream';
 import { dummySamples, type DummySignal } from '../src/webview/timeline/timeline-fft-dummy';
 import { prepareTimelineLiveSamples } from '../src/webview/timeline/timeline-live';
 import { createTimelineEntry } from '../src/webview/timeline/timeline-entry-state';
@@ -79,6 +79,16 @@ function postMessage(msg: any) {
     case 'startFft':
       stream = new TimelineFftStream({ ...ids, size: msg.size, expression: msg.expression, token: msg.token });
       break;
+    case 'analyzeFftRange': {
+      stream = undefined;
+      const start = Math.max(bounds().start, msg.range.start);
+      const end = Math.min(bounds().end, msg.range.end);
+      const first = Math.ceil(start * rate / 1000);
+      const count = Math.max(0, Math.floor(end * rate / 1000) + 1 - first);
+      const points = samples(first, count).find(s => s.expression === msg.expression)?.data ?? [];
+      send(fftRangeUpdate(msg, points));
+      break;
+    }
     case 'stopFft':
       if (stream?.request.token === msg.token) stream = undefined;
       break;

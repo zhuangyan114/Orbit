@@ -50,4 +50,28 @@ describe('raw FFT window', () => {
     const chunks = b.accept([samples(1400, 100)], 430);
     expect(chunks).toEqual(whole);
   });
+
+  it.each([4, 12])('keeps producing spectra through recurring %dx delays and clears the warning on recovery', periods => {
+    const stream = new TimelineFftStream(request);
+    // Delay every 64th sample on a 4 kHz clock, then feed one full steady window.
+    const input = samples(0, request.size * 2);
+    let ticks = 0;
+    for (const [i, point] of input.data.entries()) {
+      if (i > 0) ticks += i < request.size && i % 64 === 0 ? periods : 1;
+      point.timestamp = ticks / 4;
+      point.value = Math.sin(2 * Math.PI * 50 * point.timestamp / 1000);
+    }
+    for (let end = 256; end <= input.data.length; end += 256) {
+      const batch = { ...input, data: input.data.slice(end - 256, end) };
+      const update = stream.accept([batch], end)!;
+      expect(update.count).toBe(Math.min(end, request.size));
+      if (end < request.size) continue;
+      const result = analyzeSpectrum(update.frame!);
+      if (typeof result === 'string') throw new Error(result);
+      expect(result.irregular).toBe(end < input.data.length);
+      expect(result.start).toBe(input.data[end - request.size].timestamp);
+      expect(result.end).toBe(input.data[end - 1].timestamp);
+      expect(Math.abs(result.peaks[0].hz - 50)).toBeLessThan(0.5);
+    }
+  });
 });

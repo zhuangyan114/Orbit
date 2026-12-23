@@ -140,7 +140,7 @@ export class SeggerRttMemoryEngine {
     if (!Number.isInteger(controlBlockAddress) || controlBlockAddress <= 0 || controlBlockAddress > 0xFFFFFFFF) {
       return this.fail('RTT Control Block address is invalid', 'RttInvalidControlBlock');
     }
-    const cb = await this.readControlBlock(controlBlockAddress >>> 0, checked.normalized, 'watch');
+    const cb = await this.readControlBlock(controlBlockAddress >>> 0, checked.normalized, 'background');
     if (!cb.ok || !cb.data) {
       return { ...cb, data: undefined };
     }

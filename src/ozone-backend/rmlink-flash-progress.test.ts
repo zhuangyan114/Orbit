@@ -8,6 +8,36 @@ const sectors = [0, 1, 2, 3, 4].map(number => ({
 }));
 
 describe('RMLink Flash progress', () => {
+  it('reports only changed sectors and never invents a write for an identical image', () => {
+    const messages:string[]=[];
+    const reporter=()=>createRMLinkFlashProgressReporter(0x08000000,131072,sectors,m=>messages.push(m));
+    const report=reporter();
+    report({phase:'compare_sectors',sector_pipeline:true,probe_received_bytes:0});
+    const plan={changed_sectors:[0x08004000,0x08010000],upload_bytes:81920};
+    report({...plan,phase:'erase',erased_pages:1});
+    report({...plan,phase:'wait_sector',erased_pages:2,programmed_bytes:16384});
+    report({...plan,phase:'complete',verified:true,backend:'probe'});
+    expect(messages[1]).toContain('正在比对扇区 SHA-256');
+    expect(messages[2]).toContain('0x08010000 至 0x0801FFFF，已擦除 1/2');
+    expect(messages[3]).toContain('等待扇区数据 0x08010000');
+    expect(messages).toContain('已上传 81920 字节至 RMLink');
+    expect(messages).toContain('已写入 0x08004000、0x08010000，共 81920 字节');
+    messages.length=0;
+    reporter()({phase:'complete',verified:true,backend:'probe',changed_sectors:[],upload_bytes:0});
+    expect(messages.at(-1)).toContain('镜像一致');
+    expect(messages.some(m=>/已上传|已写入|已擦除/.test(m))).toBe(false);
+  });
+  it('shows overlapping upload and sector operations without claiming early completion', () => {
+    const messages: string[] = [];
+    const report = createRMLinkFlashProgressReporter(0x08000000, 131072, sectors, message => messages.push(message));
+    const partial = {sector_pipeline:true, probe_received_bytes:65536};
+    report({...partial, phase:'program', programmed_bytes:32768});
+    report({...partial, phase:'wait_sector', programmed_bytes:65536});
+    expect(messages[1]).toContain('上传至 RMLink 50%，写入中');
+    expect(messages[2]).toBe('上传至 RMLink 50%，等待扇区数据 0x08010000 至 0x0801FFFF');
+    expect(messages.some(m=>m.startsWith('烧录完成'))).toBe(false);
+  });
+
   it('logs retry, fallback and progress rollback once, including recovery first seen at completion', () => {
     const messages: string[] = [];
     const report = createRMLinkFlashProgressReporter(0x08000000, 131072, sectors, message => messages.push(message));

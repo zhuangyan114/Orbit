@@ -146,7 +146,7 @@ export class RMLinkClient {
     return this.request('POST', `/sessions/${this.session}/target`, {command, ...parameters});
   }
   async deviceHealth(deviceId) {return this.request('GET',`/devices/${deviceId}/health`);}
-  async flashImage(data, address = 0x08000000, signal, {backend = 'auto',verifyOnHost = false,resetAfter=true,timeoutMs=180000,onProgress} = {}) {
+  async flashImage(data, address = 0x08000000, signal, {backend = 'auto',verifyOnHost = false,resetAfter=true,sectorPipeline=false,skipUnchanged=false,timeoutMs=180000,onProgress} = {}) {
     if (!this.session) throw new Error('RMLink owner lost or session closed');
     if (this.flashPending) throw new Error('Flash upload already running');
     const image=Buffer.from(data), path=`/sessions/${this.session}/flash`;
@@ -175,7 +175,8 @@ export class RMLinkClient {
     signal?.addEventListener('abort',cancel,{once:true});
     try {
       check();started=true;
-      await this.request('POST',path,{action:'begin',address,byte_length:image.length,sha256:createHash('sha256').update(image).digest('hex'),backend,verify_on_host:verifyOnHost,reset_after:resetAfter});
+      await this.request('POST',path,{action:'begin',address,byte_length:image.length,sha256:createHash('sha256').update(image).digest('hex'),backend,verify_on_host:verifyOnHost,reset_after:resetAfter,
+        ...(sectorPipeline || skipUnchanged ? {sector_pipeline:true} : {}),...(skipUnchanged ? {skip_unchanged:true} : {})});
       report({phase:'staging',address,byte_length:image.length,received_bytes:0});
       for(let offset=0;offset<image.length;offset+=4096){check();await this.request('POST',path,{action:'chunk',offset,data:image.subarray(offset,offset+4096).toString('hex')});}
       check();

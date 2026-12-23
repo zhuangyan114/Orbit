@@ -190,7 +190,7 @@ export class RMLinkTargetChannel implements SessionTargetOwner {
     return this.success({});
   }
   async subscribe(kind:'memory_series'|'memory_snapshot'|'rtt_stream',config:SubscriptionConfig) {
-    return this.scheduler.schedule(()=>this.subscribeSerial(kind,config),{priority:'control'});
+    return this.scheduler.schedule(()=>this.subscribeSerial(kind,config),{priority:kind==='rtt_stream'?'background':'control'});
   }
   private async subscribeSerial(kind:'memory_series'|'memory_snapshot'|'rtt_stream',config:SubscriptionConfig) {
     if(!this.connected)throw new Error('RMLink owner unavailable');
@@ -243,7 +243,7 @@ export class RMLinkTargetChannel implements SessionTargetOwner {
     await this.scheduler.schedule(async()=>{
       await this.client.unsubscribe(id);this.activeCaptures.delete(id);
       if(!this.activeCaptures.size)await this.stopCaptureStream();
-    },{priority:'control'});
+    },{priority:this.rttIds.has(id)?'background':'control'});
   }
   private async stopCaptureStream() {
     const task=this.streamTask,abort=this.streamAbort;abort?.abort();
@@ -290,25 +290,26 @@ export class RMLinkTargetChannel implements SessionTargetOwner {
     if(!Number.isInteger(controlBlockAddress) || controlBlockAddress<=0 || controlBlockAddress>0xFFFFFFFF) {
       return this.failure('RTT control block address must be a positive uint32','DapInvalidRequest');
     }
-    if(options?.ramRanges!==undefined) {
-      const checked=validateRttMemoryRanges(options.ramRanges,false,'ramRanges');
-      if(!checked.ok)return this.failure(checked.message,'DapInvalidRequest');
-      this.rttCustomRamRanges=checked.normalized;
-    } else {
-      this.rttCustomRamRanges=undefined;
+    const resolved=this.resolveRttRamRanges(options?.ramRanges);
+    if(!resolved.ok)return resolved.result;
+    // The probe accepts a subscription before its first read. Missing RTT magic
+    // then pauses that slot indefinitely. Let the coordinator retry the read-only
+    // header check until firmware publishes the ID, before starting the stream.
+    const started=await this.rttMemoryEngine.start(controlBlockAddress,resolved.ranges);
+    if(!started.ok)return started;
+    if(!options?.memoryBacked) {
+      try {
+        const r=await this.subscribe('rtt_stream',{control_block_address:controlBlockAddress});
+        this.rttIds.add(r.subscription_id);
+      } catch(error) {
+        this.rttMemoryEngine.stop();
+        return this.failure(String(error),'RMLinkRttFailed');
+      }
     }
-    this.rttControlBlockAddress=controlBlockAddress>>>0;
-    if(options?.memoryBacked) {
-      const resolved=this.resolveRttRamRanges(this.rttCustomRamRanges);
-      if(!resolved.ok)return resolved.result;
-      const started=await this.rttMemoryEngine.start(this.rttControlBlockAddress,resolved.ranges);
-      if(!started.ok)return started;
-      this.rttMemoryOnly=true;
-      return this.success({controlBlockAddress:this.rttControlBlockAddress,memoryBacked:true});
-    }
-    this.rttMemoryOnly=false;
-    try {const r=await this.subscribe('rtt_stream',{control_block_address:this.rttControlBlockAddress});this.rttIds.add(r.subscription_id);return this.success({});}
-    catch(error){return this.failure(String(error),'RMLinkRttFailed');}
+    this.rttControlBlockAddress=controlBlockAddress;
+    this.rttCustomRamRanges=options?.ramRanges!==undefined?resolved.ranges:undefined;
+    this.rttMemoryOnly=options?.memoryBacked===true;
+    return this.success(this.rttMemoryOnly?{controlBlockAddress,memoryBacked:true}:{});
   }
   async enumerateRtt(controlBlockAddress?:number,options?:CmsisDapRttEnumOptions):Promise<CppJLinkResult<CmsisDapRttEnumResult>> {
     if(!this.connected)return this.failure('RMLink owner unavailable','NativeOwnerLost');
@@ -430,7 +431,7 @@ export class RMLinkTargetChannel implements SessionTargetOwner {
                 try {options.onProgress?.(message);} catch {}
               });
             const job=await this.client.flashImage(group.image,group.address,options.signal,{
-              resetAfter:i===images.length-1,timeoutMs:660000,onProgress:reportProgress,
+              resetAfter:i===images.length-1,sectorPipeline:true,skipUnchanged:true,timeoutMs:660000,onProgress:reportProgress,
             });
             if(job.verified!==true)throw new Error('Flash did not report a complete image verification');
             reportProgress({...job,phase:'complete'});
@@ -450,8 +451,13 @@ export class RMLinkTargetChannel implements SessionTargetOwner {
         if(result.verified!==true)throw new Error('Flash did not report a complete image verification');
         this.breakpoints.clear();this.rttIds.clear();this.rttData.clear();
         this.activeCaptures.clear();
-        return this.success({success:true,message:'RMLink service programmed and fully verified the image',
-          reports:[],erasedSectors:sectors,target,diagnostics:result});
+        const erasedSectors=sectors.filter(sector=>result.jobs.some((job,i)=>{
+          const group=images[i];
+          return sector.address>=group.address && sector.address<group.address+group.size &&
+            (!Array.isArray(job.changed_sectors) || job.changed_sectors.includes(sector.address));
+        }));
+        return this.success({success:true,message:'RMLink service verified the complete image',
+          reports:[],erasedSectors,target,diagnostics:result});
     }catch(error){
       const failure=error as {name?:string;errorCode?:string;code?:string;ownerLost?:boolean;httpStatus?:number;details?:{progress?:Record<string,unknown>}};
       if(failure.ownerLost)this.connected=false;

@@ -10,7 +10,8 @@ function argument(name, fallback = undefined) {
 
 const useMock = process.argv.includes('--mock');
 const helperPath = path.resolve(argument('helper', path.join('out', 'native', 'win32-x64', 'orbit-jlink-helper.exe')));
-const dllPath = argument('dll', useMock ? path.join('out', 'native', 'win32-x64', 'test', 'JLink_x64.dll') : '');
+const mockDir = path.resolve(__dirname, '..', 'out', 'native', 'win32-x64', 'test');
+const dllPath = useMock ? path.resolve(argument('dll', path.join(mockDir, 'JLink_x64.dll'))) : argument('dll', '');
 const device = argument('device', 'STM32F407VG');
 const speedKHz = Number(argument('speed', '4000'));
 const runHardware = process.argv.includes('--hardware') || useMock;
@@ -45,6 +46,14 @@ function request(method, params = {}) {
   });
 }
 
+// The helper can fall back to an installed SEGGER DLL if LoadLibrary fails.
+// Verify the loaded module before even probing, since mock tests write RAM.
+function requireMockDll(load, expectedPath, expectedVersion) {
+  if (!load.ok || load.data?.dllPath !== expectedPath || load.data?.dllVersion !== expectedVersion) {
+    throw new Error(`Mock DLL required: expected ${expectedPath} (${expectedVersion}), got ${load.data?.dllPath} (${load.data?.dllVersion}). Aborting before probe/connect.`);
+  }
+}
+
 async function main() {
   const hello = await request('hello', {
     clientProtocol: 2,
@@ -63,6 +72,7 @@ async function main() {
   if (loadOnly || runHardware) {
     const load = await request('load', { dllPath });
     if (!load.ok) throw new Error(`${load.errorCode}: ${load.message}`);
+    if (useMock) requireMockDll(load, dllPath, 99901);
     console.log(`load: ${load.data.dllPath}, version=${load.data.dllVersion}`);
   }
 
@@ -676,7 +686,7 @@ async function runRttStage33MockMatrix() {
 }
 
 async function runMissingEntryJLinkMockMatrix() {
-  const noWriteDllPath = path.join('out', 'native', 'win32-x64', 'test', 'JLink_x64_no_write.dll');
+  const noWriteDllPath = path.join(mockDir, 'JLink_x64_no_write.dll');
   const helper = spawn(helperPath, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const helperLines = readline.createInterface({ input: helper.stdout });
   const helperPending = new Map();
@@ -706,6 +716,7 @@ async function runMissingEntryJLinkMockMatrix() {
     const hello = await call('hello', { clientProtocol: 2, extensionVersion: 'missing-entry-smoke' });
     assertMock(hello.ok, `missing-entry hello failed: ${JSON.stringify(hello)}`);
 
+    requireMockDll(await call('load', { dllPath: noWriteDllPath }), noWriteDllPath, 79000);
     const connect = await call('connect', { dllPath: noWriteDllPath, device, speedKHz, interface: 'SWD' });
     assertMock(connect.ok
       && connect.data?.dllApis?.readMem === true

@@ -8,6 +8,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 class ClientModel {
+  rttReady=true;
+  rttAddress=0x20000400;
   opened=0;closed=0;calls:string[]=[];failed=false;rejectOnce=false;
   images:Array<{data:Buffer;address:number}>=[];
   streamOpens=0;flashError:Error|null=null;flashSignal:AbortSignal|undefined;
@@ -15,9 +17,18 @@ class ClientModel {
   async init() {return {devices:this.devices};}
   async open() {this.opened++;}
   async close() {this.closed++;}
-  async target(command:string) {
+  async target(command:string,params?:{address?:number;byte_length?:number}) {
     this.calls.push(command);if(this.failed)throw new Error('owner lost');
     if(this.rejectOnce){this.rejectOnce=false;throw Object.assign(new Error('invalid register'),{httpStatus:400,errorCode:'InvalidRequest'});}
+    if(command==='read_memory' && params?.address===this.rttAddress) {
+      const header=Buffer.alloc(24);
+      if(this.rttReady) {
+        header.write('SEGGER RTT');
+        header.writeUInt32LE(3,16);
+        header.writeUInt32LE(3,20);
+      }
+      return {data:header.subarray(0,params.byte_length).toString('hex')};
+    }
     if(command==='read_memory')return {data:'78563412'};
     if(command==='state')return {state:'Running'};
     if(command==='halt' || command==='step')return {command,dhcsr:0x30003};
@@ -27,7 +38,9 @@ class ClientModel {
   }
   async subscribe() {return {subscription_id:3,capture_id:1};}
   async unsubscribe() {}
-  async flashImage(data:Uint8Array,address:number,signal?:AbortSignal) {
+  async flashImage(data:Uint8Array,address:number,signal?:AbortSignal,options?:{sectorPipeline?:boolean;skipUnchanged?:boolean}) {
+    expect(options?.sectorPipeline).toBe(true);
+    expect(options?.skipUnchanged).toBe(true);
     this.flashSignal=signal;this.images.push({data:Buffer.from(data),address});
     if(this.flashError)throw this.flashError;
     return {verified:true,verification:'probe_full_compare',host_verified:false,probe_verified:true};
@@ -36,7 +49,7 @@ class ClientModel {
     this.streamOpens++;
     yield {sample:{subscriptionId:3,kind:3,captureId:0,revision:1,sequence:0,timestampUs:0n,durationUs:0,validBitmap:0,flags:0,channel:0,byteSequence:0n,data:Buffer.from('old')}};
     yield {sample:{subscriptionId:3,kind:3,captureId:1,revision:1,sequence:0,timestampUs:1n,durationUs:0,validBitmap:0,flags:0,channel:0,byteSequence:0n,data:Buffer.from('abc')}};
-    await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));
+    if(!signal.aborted)await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));
   }
 }
 describe('RMLink public-service owner',()=>{
@@ -123,14 +136,62 @@ describe('RMLink public-service owner',()=>{
     expect((await selector.readMemory(0x20000000,4)).data?.bytes).toEqual(Buffer.from('78563412','hex'));
     expect(model.opened).toBe(1);await selector.dispose();expect(model.closed).toBe(1);
   });
-  it('RTT reads consume the subscription cache without target polling',async()=>{
+  it('waits for H723 firmware to publish the RTT header before creating the probe subscription',async()=>{
+    const model=new ClientModel(),owner=new RMLinkTargetChannel(model as unknown as RMLinkClient);
+    model.rttAddress=0x20005800;
+    model.rttReady=false;
+    const subscribe=vi.spyOn(model,'subscribe');
+    try {
+      await owner.connect({device:'STM32H723VGT6',speedKHz:20000,rmlinkDeviceId:'50787d15a924'});
+      for(let attempt=0;attempt<2;attempt++) {
+        expect(await owner.startRtt(model.rttAddress)).toMatchObject({ok:false,errorCode:'RttInvalidControlBlock'});
+      }
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(model.streamOpens).toBe(0);
+      model.rttReady=true;
+      expect(await owner.startRtt(model.rttAddress)).toMatchObject({ok:true});
+      await new Promise(resolve=>setImmediate(resolve));
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      expect(subscribe).toHaveBeenCalledWith('rtt_stream',{control_block_address:model.rttAddress});
+      expect((await owner.readRtt(0,256)).data?.bytes.toString()).toBe('abc');
+      expect(model.calls).toEqual(['connect','read_memory','read_memory','read_memory']);
+      expect(model.opened).toBe(1);
+    } finally {await owner.dispose();}
+  });
+  it('joins a running Timeline stream after RTT initialization and leaves it open on RTT stop',async()=>{
+    const model=new ClientModel(),owner=new RMLinkTargetChannel(model as unknown as RMLinkClient);
+    model.rttReady=false;
+    let publish!:()=>void;
+    const ready=new Promise<void>(resolve=>publish=resolve);
+    const stream=model.stream.bind(model);
+    model.stream=async function*(options) {
+      await ready;
+      yield* stream(options);
+    };
+    model.subscribe=async(kind?:string)=>({subscription_id:kind==='memory_series'?1:3,capture_id:1});
+    const unsubscribe=vi.spyOn(model,'unsubscribe');
+    try {
+      await owner.connect({device:'STM32F103C8',speedKHz:4000});
+      await owner.subscribe('memory_series',{addresses:[0x20000100]});
+      expect(await owner.startRtt(model.rttAddress)).toMatchObject({ok:false,errorCode:'RttInvalidControlBlock'});
+      model.rttReady=true;
+      expect((await owner.startRtt(model.rttAddress)).ok).toBe(true);
+      publish();
+      await new Promise(resolve=>setImmediate(resolve));
+      expect((await owner.readRtt(0,256)).data?.bytes.toString()).toBe('abc');
+      expect((await owner.stopRtt()).ok).toBe(true);
+      expect(unsubscribe.mock.calls).toEqual([[3]]);
+      expect(model.streamOpens).toBe(1);
+    } finally {publish();await owner.dispose();}
+  });
+  it('RTT reads consume the subscription cache without target polling after the header check',async()=>{
     const model=new ClientModel(),owner=new RMLinkTargetChannel(model as unknown as RMLinkClient);
     await owner.connect({device:'STM32F103C8',speedKHz:4000,rmlinkDeviceId:'50787d15a924'});
     expect((await owner.startRtt(0x20000400)).ok).toBe(true);
     await new Promise(resolve=>setImmediate(resolve));
     expect((await owner.readRtt(0,2)).data?.bytes.toString()).toBe('ab');
     expect((await owner.readRtt(0,2)).data?.bytes.toString()).toBe('c');
-    expect(model.calls).toEqual(['connect']);await owner.dispose();
+    expect(model.calls).toEqual(['connect','read_memory']);await owner.dispose();
   });
   it('owner loss terminates access and instruction stepping returns halted state',async()=>{
     const model=new ClientModel(),owner=new RMLinkTargetChannel(model as unknown as RMLinkClient);

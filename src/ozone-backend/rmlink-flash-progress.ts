@@ -8,6 +8,9 @@ interface FlashProgress {
   erased_pages?: number;
   programmed_bytes?: number;
   probe_received_bytes?: number;
+  sector_pipeline?: boolean;
+  changed_sectors?: number[];
+  upload_bytes?: number;
   probe_verified_bytes?: number;
   probe_error_address?: number;
   erase_strategy?: string;
@@ -58,7 +61,10 @@ export function createRMLinkFlashProgressReporter(
   return snapshot => {
     if (finished) return;
     const progress = snapshot as FlashProgress;
-    const erased = Math.min(sectors.length, Math.max(0, progress.erased_pages ?? 0));
+    const planned = progress.changed_sectors;
+    const active = planned ? sectors.filter(s => planned.includes(s.address)) : sectors;
+    const bytes = progress.upload_bytes ?? size;
+    const erased = Math.min(active.length, Math.max(0, progress.erased_pages ?? 0));
     const programmed = Math.min(size, Math.max(0, progress.programmed_bytes ?? 0));
     const recovery = progress.probe_recovery;
     if (recovery && recovery.ram_retries > reportedRetries) {
@@ -80,11 +86,20 @@ export function createRMLinkFlashProgressReporter(
       finished = true;
       const stages = progress.probe_stage_us;
       const stageDuration = (name: string) => duration(stages?.[name] === undefined ? undefined : stages[name] / 1000);
-      if (progress.backend === 'probe') emit(`已上传 ${size} 字节至 RMLink${duration(progress.timings?.probe_upload_ms)}`);
+      if (planned) {
+        emit(`SHA-256 比对完成，跳过 ${sectors.length-active.length}/${sectors.length} 个相同扇区${duration(progress.timings?.probe_compare_ms)}`);
+        if (!active.length) {
+          emit(`镜像一致，已跳过上传、擦除和写入 ${range}${duration(progress.timings?.enhanced_total_ms ?? progress.host_elapsed_ms)}（总计）`);
+          return;
+        }
+      }
+      if (progress.sector_pipeline) emit('已使用扇区流水烧录，上传与擦写计时有重叠');
+      if (progress.backend === 'probe') emit(`已上传 ${bytes} 字节至 RMLink${duration(progress.timings?.probe_upload_ms)}`);
       if (stages?.preflight !== undefined) emit(`目标预检查完成${stageDuration('preflight')}`);
       if (stages?.loader !== undefined) emit(`烧录算法加载与初始化完成${stageDuration('loader')}`);
-      emit(`已擦除 ${range}，共 ${sectors.length} 个扇区${stageDuration('erase')}`);
-      emit(`已写入 ${range}，共 ${size} 字节${stageDuration('program')}`);
+      const writtenRange = active.length === sectors.length ? range : active.map(s=>address(s.address)).join('、');
+      emit(`已擦除 ${writtenRange}，共 ${active.length} 个扇区${stageDuration('erase')}`);
+      emit(`已写入 ${writtenRange}，共 ${bytes} 字节${stageDuration('program')}`);
       emit(`已校验 ${range}，${size} 字节全部通过${stageDuration('full_verify')}`);
       if (recovery?.ram_retries) {
         emit(`恢复汇总，RAM 重传 ${recovery.ram_retries} 次，实际擦除 ${recovery.erase_operations} 次${duration(recovery.elapsed_us / 1000)}`);
@@ -107,25 +122,32 @@ export function createRMLinkFlashProgressReporter(
       case 'staging': message = `准备镜像中... ${range}`; break;
       case 'staged': message = `镜像已提交至连接服务${duration(progress.host_elapsed_ms)}`; break;
       case 'upload_probe': {
-        const percent = Math.floor((progress.probe_received_bytes ?? 0) * 10 / size) * 10;
+        const percent = Math.floor((progress.probe_received_bytes ?? 0) * 10 / Math.max(1,bytes)) * 10;
         message = `上传至 RMLink 中... ${range}，${percent}%`;
         break;
       }
       case 'probe_ready': message = `RMLink 镜像缓存已就绪，共 ${size} 字节`; break;
       case 'preflight': message = '目标预检查中...'; break;
+      case 'compare_sectors':
+      case 'plan_ready': message = `正在比对扇区 SHA-256... ${range}`; break;
       case 'load_algorithm': message = '烧录算法加载与初始化中...'; break;
+      case 'wait_sector': {
+        const sector = active[erased-1] ?? sectors.find(item => item.address === start + programmed);
+        message = sector ? `等待扇区数据 ${address(sector.address)} 至 ${address(sector.address + sector.size - 1)}` : '等待扇区数据';
+        break;
+      }
       case 'erase': {
         const recovering = recovery?.downgraded && recovery.sector_size > 0
-          && programmed === recovery.sector_address - start;
+          && programmed === active.filter(s=>s.address<recovery.sector_address).reduce((sum,s)=>sum+s.size,0);
         const sector = recovering ? sectors.find(sector => sector.address === recovery.sector_address)
-          : progress.erase_strategy === 'mass' ? undefined : sectors[erased];
+          : progress.erase_strategy === 'mass' ? undefined : active[erased];
         const current = sector ? `${address(sector.address)} 至 ${address(sector.address + sector.size - 1)}` : range;
-        message = `${recovering ? '重新擦除中' : '擦除中'}... ${current}，已擦除 ${erased}/${sectors.length} 个扇区`;
+        message = `${recovering ? '重新擦除中' : '擦除中'}... ${current}，已擦除 ${erased}/${active.length} 个扇区`;
         break;
       }
       case 'program':
       case 'verify_page': {
-        const percent = Math.floor(programmed * 10 / size) * 10;
+        const percent = Math.floor(programmed * 10 / Math.max(1,bytes)) * 10;
         message = `写入中... ${range}，${percent}%`;
         break;
       }
@@ -136,6 +158,10 @@ export function createRMLinkFlashProgressReporter(
       case 'probe_complete': message = '烧录收尾中...'; break;
       case 'progress_unavailable': message = `进度查询失败，等待烧录请求返回，${progress.error}`; break;
       default: return;
+    }
+    if (progress.sector_pipeline && progress.phase !== 'upload_probe' && (progress.probe_received_bytes ?? bytes) < bytes && !['preflight','compare_sectors','plan_ready'].includes(progress.phase ?? '')) {
+      const percent = Math.floor((progress.probe_received_bytes ?? 0) * 10 / bytes) * 10;
+      message = `上传至 RMLink ${percent}%，${message}`;
     }
     if (message !== previousMessage) emit(message);
     previousMessage = message;

@@ -78,7 +78,7 @@ flowchart TD
 | DAP Adapter | `src/debugadapter.ts`、`src/debug/dap-session.ts` | DAP 协议、目标控制、变量/内存、RTT、采样、停止/终止事件；不导入 `vscode` |
 | J-Link helper | `native/jlink-helper/src/main.cpp` | 在独立进程加载 `JLink_x64.dll`，提供 J-Link 控制、内存、断点、源码步进和 RTT |
 | CMSIS-DAP helper | `native/cmsis-dap-helper/src/main.cpp` | 枚举 HID/WinUSB/TCP、CMSIS-DAP framing、SWD/DP/AP、Cortex-M 控制、内存、FPB、Flash Algorithm 和内存型 RTT |
-| RMLink 连接服务 | `src/ozone-backend/rmlink-target-channel.ts`、`clients/rmlink/` | 经 `@rmlink/client` 接入 RMLink 服务，提供 SWD 控制、缓存/页镜像烧录及板端订阅采样 |
+| RMLink 连接服务 | `src/ozone-backend/rmlink-target-channel.ts`、`clients/rmlink/` | 经 `@rmlink/client` 接入 RMLink 服务，提供 SWD 控制、源码级步进、缓存/扇区增量与流水线烧录、板端订阅采样和 RTT |
 
 一次调试会话只启动所选 owner 所需的 helper。J-Link DLL 由 J-Link helper 加载。
 
@@ -87,7 +87,7 @@ flowchart TD
 - `probe: "auto"` 先运行只读可用性发现：J-Link 成功即选择 J-Link；只有 J-Link 不可用时才枚举 CMSIS-DAP。两者同时连接时固定选择 J-Link。discovery helper 在正式连接前释放，不成为 target owner，也不执行 Flash。
 - `probe: "jlink"` 使用 `jlink-native`。启动失败后释放 helper 并返回错误。已连接 owner 丢失时结束会话，重新连接需开启新会话。
 - `probe: "cmsis-dap"` 只创建 `cmsis-dap` owner。`cmsisDapTransport: "auto"` 优先 WinUSB v2，再选择兼容的 HID v1；不会回退到 J-Link 或第二个 helper。`tcp` 由同一个 helper 通过 TCP（OpenOCD cmsis-dap `tcp` 帧格式）连接 `cmsisDapPath` 指定的网络探针。
-- `probe: "rmlink"`（或指定 `rmlinkDeviceId`）创建 `RMLinkTargetChannel` owner，不会与 J-Link 或 CMSIS-DAP helper 并存。Timeline 优先使用板端 `memory_series` 订阅并支持断线指数退避自动重连；不进入 XR-DAP 或主机轮询重复采样。
+- `probe: "rmlink"`（或指定 `rmlinkDeviceId`）创建 `RMLinkTargetChannel` owner，不会与 J-Link 或 CMSIS-DAP helper 并存。烧录默认启用 `skipUnchanged`（扇区 SHA-256 增量比对）与 `sectorPipeline`（扇区流水线烧录），旧服务/探针自动回退串行流程；Timeline 优先使用板端 `memory_series` 订阅并支持断线指数退避自动重连，不进入 XR-DAP 或主机轮询重复采样；RTT 在订阅 `rtt_stream` 前先以 `background` 优先级只读校验控制块头，避免控制块未就绪时探针槽位暂停。
 - XR-DAP 探针端采样是默认关闭的可选功能，与 TCP 传输独立。只有 launch 配置显式设置 `cmsisDapXrSampling: true` 且实际 owner 为 CMSIS-DAP 时，`dataSamplingStart` 才创建 `ProbeTimelineSampler`（`src/debug/probe-timeline-sampler.ts`）：经 commander `startProbeSampling` → `CmsisDapTargetChannel` → helper `xrSamplingStart` 让探针定时采样，再以 timeline 优先级轮询 `xrSamplingRead`，用 `ProbeClock` 换算探针时钟；不支持或读取失败时退回主机采样。普通会话直接走原有 `readFastDataSampling`，不查询 XR INFO、不发送 XR 命令。
 - XR 已启用且正在采样期间，helper 在 `dispatch()` 入口按 `xrSamplingRoute()` 处理请求：标量读取和运行态 DHCSR 查询改用厂商 READ，其余请求先停止采样、执行后恢复；`open`/`connect`/`disconnect`/`close`/`shutdown` 结束采样。未开启 XR 时，helper 拒绝 XR RPC，也不按设备序列号自动发送 XR 停止命令。自动 RTT 文本轮询只在 XR 采样活动期间暂停。详见 [XR-DAP 隔离边界](xr-dap-isolation.md)。
 - Flash、DAP、Watch、Timeline、RTT、内置 RTOS 面板、Memory View 和 Peripheral Viewer 都复用当前 owner。
@@ -113,7 +113,7 @@ control > watch > timeline > background
 
 1. **Watch / evaluate**: Webview 或 VS Code DAP request -> `DapSession` -> `OzoneBackend` -> 当前 owner。运行态 realtime path 不额外查询 target state。
 2. **Timeline**: `DataSamplingManager` -> 活动 session `dataSample` -> scheduler timeline work -> `ozoneDataSamples`；结果发布前检查 session identity 和 generation。
-3. **RTT**: J-Link owner 使用 DLL RTT API；CMSIS-DAP owner通过目标内存读取 SEGGER RTT control block 和 ring buffer。两者都属于当前 owner，轮询为 background work。
+3. **RTT**: J-Link owner 使用 DLL RTT API；CMSIS-DAP owner 通过目标内存读取 SEGGER RTT control block 和 ring buffer；RMLink owner 先以 `background` 优先级只读校验控制块头再建立 `rtt_stream` 订阅。三者都复用当前 owner，订阅管理与轮询均为 background work。
 4. **Viewer / Automation API / MCP**: Viewer 使用标准 DAP `variables`、`memoryReference`、`readMemory`、`writeMemory` 和 SVD metadata。Automation API v1 只监听 `127.0.0.1`，按 `instanceId`/`projectId`/`sessionId`/`sessionGeneration` 绑定可见 Orbit session；MCP、Node CLI 和 Python 客户端都走同一 `/v1/rpc` 与 `/v1/events`。活动 DAP session 存在时不得回退 Extension Host backend，也不得创建第二个 target owner。
 
 ## Automation API v1
